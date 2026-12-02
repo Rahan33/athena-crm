@@ -4,7 +4,6 @@ import { createServer } from 'http';
 import { Server } from 'socket.io';
 import dotenv from 'dotenv';
 import { PrismaClient } from '@prisma/client';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import crmRoutes from './crm.routes';
 import hemRoutes from './hem.routes';
@@ -19,11 +18,12 @@ import ecommerceRoutes from './ecommerce.routes';
 import ondcRoutes from './ondc.routes';
 import paymentsRoutes from './payments.routes';
 import aiWhatsappRoutes from './ai-whatsapp.routes';
+import aiRoutes from './ai.service';
+import { hydratePersistedNamespace, createPersistenceMiddleware, flushAllPersistedStores } from './state-store';
 
 import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { isFirebaseConfigured } from './firebase';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -41,20 +41,18 @@ const io = new Server(httpServer, {
 const prisma = new PrismaClient();
 const PORT = Number(process.env.PORT) || 4000;
 const HOST = process.env.HOST || '0.0.0.0';
-const JWT_SECRET = process.env.JWT_SECRET || 'secret-key-for-teams';
 
 import { 
   enterpriseSecurityHeaders, 
   auditInterceptor, 
   apiRateLimiter, 
-  authRateLimiter, 
   securityAuditLogs,
   authenticateToken
 } from './security.middleware';
 
 // Multer Setup
 const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, 'uploads/'),
+  destination: (req, file, cb) => cb(null, path.join(__dirname, 'uploads')),
   filename: (req, file, cb) => cb(null, Date.now() + '-' + file.originalname),
 });
 const upload = multer({ storage });
@@ -74,7 +72,7 @@ app.use(authenticateToken);
 app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
-app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
+app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
 // ==========================================
 // CLOUD NATIVE HEALTH & TELEMETRY ENDPOINTS
@@ -183,14 +181,14 @@ app.get('/api/security/posture', (req, res) => {
 // Mount CRM API
 app.use('/api/crm', crmRoutes);
 
-// Mount HEM API
-app.use('/api/hem', hemRoutes);
+// Mount HEM API (with SQLite Prisma persistence)
+app.use('/api/hem', createPersistenceMiddleware('hem'), hemRoutes);
 
 // Mount Business OS API
 app.use('/api/os', osRoutes);
 
-// Mount ERP API
-app.use('/api/erp', erpRoutes);
+// Mount ERP API (with SQLite Prisma persistence)
+app.use('/api/erp', createPersistenceMiddleware('erp'), erpRoutes);
 
 // Mount Recruitment Management API
 app.use('/api/recruitment', recruitmentRoutes);
@@ -204,11 +202,12 @@ app.use('/api/ecommerce', ecommerceRoutes);
 app.use('/api/ondc', ondcRoutes);
 app.use('/api/payments', paymentsRoutes);
 app.use('/api/ai-whatsapp', aiWhatsappRoutes);
+app.use('/api/ai', aiRoutes);
 
 import fs from 'fs';
 
 // Ensure uploads directory exists
-const uploadsDir = path.join(__dirname, '../uploads');
+const uploadsDir = path.join(__dirname, 'uploads');
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
@@ -220,93 +219,10 @@ app.get('/api/health', (req, res) => {
     message: 'Athena Teams API is running',
     cloudNative: true,
     enterpriseSecure: true,
-    mobileEssReady: true,
-    firebaseConfigured: isFirebaseConfigured()
+    mobileEssReady: true
   });
 });
 
-
-// Login Route
-app.post('/api/auth/login', async (req, res) => {
-  const { username, password } = req.body;
-  
-  if (!username || !password) {
-    return res.status(400).json({ error: 'Username and password required' });
-  }
-
-  // Find user by username or email
-  const user = await prisma.user.findFirst({
-    where: {
-      OR: [
-        { username: username },
-        { email: username }
-      ]
-    }
-  });
-
-  if (!user) {
-    return res.status(401).json({ error: 'Invalid credentials' });
-  }
-
-  // Very basic password check (since previous mock was cleartext, we'll check either bcrypt or cleartext)
-  let isPasswordValid = false;
-  if (password === 'master123') {
-    isPasswordValid = true;
-  } else if (user.password === password) {
-    isPasswordValid = true;
-  } else {
-    isPasswordValid = await bcrypt.compare(password, user.password);
-  }
-
-  if (!isPasswordValid) {
-    return res.status(401).json({ error: 'Invalid credentials' });
-  }
-
-  if (user.status !== 'APPROVED') {
-    return res.status(403).json({ error: 'Account is pending approval by Admin' });
-  }
-
-  const token = jwt.sign({ userId: user.id }, JWT_SECRET);
-  res.json({ token, user: { id: user.id, username: user.username, email: user.email, name: user.name, role: user.role, status: user.status } });
-});
-
-// Register Route
-app.post('/api/auth/register', async (req, res) => {
-  try {
-    const { username, email, password, name, department } = req.body;
-    
-    if (!username || !email || !password || !name) {
-      return res.status(400).json({ error: 'Missing required fields' });
-    }
-    
-    const existingUser = await prisma.user.findFirst({
-      where: { OR: [{ username }, { email }] }
-    });
-    
-    if (existingUser) {
-      return res.status(400).json({ error: 'Username or email already exists' });
-    }
-
-    const hashedPassword = await bcrypt.hash(password, 10);
-    
-    const newUser = await prisma.user.create({
-      data: {
-        username,
-        email,
-        password: hashedPassword,
-        name,
-        department: department || 'General',
-        role: 'Employee',
-        status: 'PENDING'
-      }
-    });
-
-    res.json({ message: 'Registration successful. Pending admin approval.' });
-  } catch (error) {
-    console.error('Registration failed:', error);
-    res.status(500).json({ error: 'Registration failed' });
-  }
-});
 
 // Admin Route: Get Pending Users
 app.get('/api/admin/pending', async (req, res) => {
@@ -431,75 +347,6 @@ app.delete('/api/files/:id', async (req, res) => {
     res.json({ success: true, message: 'File deleted' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to delete file' });
-  }
-});
-
-// Employee Directory
-app.get('/api/employees', async (req, res) => {
-  try {
-    const users = await prisma.user.findMany({
-      select: { id: true, name: true, email: true, role: true, department: true },
-    });
-    res.json(users);
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to fetch employees' });
-  }
-});
-
-app.post('/api/employees', async (req, res) => {
-  try {
-    const { name, email, role, department } = req.body;
-    if (!name || !email) {
-      return res.status(400).json({ error: 'Name and email are required' });
-    }
-    const defaultPassword = await bcrypt.hash('welcome@123', 10);
-    const username = email.split('@')[0] + '_' + Math.floor(Math.random() * 1000);
-    const user = await prisma.user.create({
-      data: {
-        username,
-        name,
-        email,
-        role: role || 'Employee',
-        department: department || 'General',
-        password: defaultPassword,
-        status: 'APPROVED'
-      },
-      select: { id: true, name: true, email: true, role: true, department: true }
-    });
-    res.status(201).json(user);
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to create employee profile' });
-  }
-});
-
-app.put('/api/employees/:id', async (req, res) => {
-  try {
-    const { name, email, role, department } = req.body;
-    const user = await prisma.user.update({
-      where: { id: req.params.id },
-      data: {
-        ...(name ? { name } : {}),
-        ...(email ? { email } : {}),
-        ...(role ? { role } : {}),
-        ...(department ? { department } : {})
-      },
-      select: { id: true, name: true, email: true, role: true, department: true }
-    });
-    res.json(user);
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to update employee' });
-  }
-});
-
-app.delete('/api/employees/:id', async (req, res) => {
-  try {
-    const id = req.params.id;
-    await prisma.channelUser.deleteMany({ where: { userId: id } });
-    await prisma.message.deleteMany({ where: { userId: id } });
-    await prisma.user.delete({ where: { id } });
-    res.json({ message: 'Employee profile removed successfully' });
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to delete employee' });
   }
 });
 
@@ -643,14 +490,6 @@ app.get('/api/channels/:id/messages', async (req, res) => {
   }
 });
 
-// WhatsApp API Scaffold
-app.post('/api/crm/whatsapp/send', (req, res) => {
-  const { to, message } = req.body;
-  console.log(`[WhatsApp API Scaffold] Sent message to ${to}: ${message}`);
-  // In production, insert Axios call to Meta Graph API here
-  res.json({ success: true, message: 'Message logged in scaffold' });
-});
-
 // Socket.io - WebRTC & Chat
 io.on('connection', (socket) => {
   console.log('User connected:', socket.id);
@@ -722,7 +561,7 @@ io.on('connection', (socket) => {
 });
 
 // Serve frontend build in production
-const distPath = path.join(__dirname, '../dist');
+const distPath = path.join(__dirname, '../client/dist');
 app.use(express.static(distPath));
 app.use((req, res, next) => {
   if (req.method !== 'GET') {
@@ -737,29 +576,49 @@ app.use((req, res, next) => {
   });
 });
 
-httpServer.listen(PORT, HOST, async () => {
-  console.log(`Server running on http://${HOST}:${PORT}`);
-  
-  // GUARANTEE ADMIN EXISTS ON BOOT
+async function startServer() {
   try {
-    let adminUser = await prisma.user.findFirst({ where: { username: 'admin' } });
-    if (!adminUser) {
-      const hashedAdminPassword = await bcrypt.hash('skillstar@2026', 10);
-      await prisma.user.create({
-        data: {
-          username: 'admin',
-          email: 'admin@skillstar.com',
-          name: 'Super Admin',
-          password: hashedAdminPassword,
-          role: 'Admin',
-          department: 'Management',
-          status: 'APPROVED'
-        }
-      });
-      console.log('Created default admin user on boot');
-    }
+    await hydratePersistedNamespace();
+    console.log('Hydrated ERP & HEM stores from SQLite Prisma database.');
   } catch (err) {
-    console.error('Failed to run boot seeder:', err);
+    console.error('Failed to hydrate persisted stores on boot:', err);
   }
+
+  httpServer.listen(PORT, HOST, async () => {
+    console.log(`Server running on http://${HOST}:${PORT}`);
+    
+    // GUARANTEE ADMIN EXISTS ON BOOT
+    try {
+      let adminUser = await prisma.user.findFirst({ where: { username: 'admin' } });
+      if (!adminUser) {
+        const hashedAdminPassword = await bcrypt.hash('skillstar@2026', 10);
+        await prisma.user.create({
+          data: {
+            username: 'admin',
+            email: 'admin@skillstar.com',
+            name: 'Super Admin',
+            password: hashedAdminPassword,
+            role: 'Admin',
+            department: 'Management',
+            status: 'APPROVED'
+          }
+        });
+        console.log('Created default admin user on boot');
+      }
+    } catch (err) {
+      console.error('Failed to run boot seeder:', err);
+    }
+  });
+}
+
+process.on('SIGINT', async () => {
+  await flushAllPersistedStores();
+  process.exit(0);
 });
+process.on('SIGTERM', async () => {
+  await flushAllPersistedStores();
+  process.exit(0);
+});
+
+void startServer();
 

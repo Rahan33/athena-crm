@@ -1,5 +1,6 @@
 import express from 'express';
 import { PrismaClient } from '@prisma/client';
+import { registerPersistedStore } from './state-store';
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -308,8 +309,8 @@ let expenseApprovalPolicy = {
   }
 };
 
-// 3. Claims Collection (Starts at 0 entries)
-let expenseClaims: any[] = [];
+// 3. Claims Collection (Starts at 0 entries - exported for Payroll sync)
+export let expenseClaims: any[] = [];
 
 // 4. Tour Advance Requests (Starts at 0 entries)
 let tourAdvanceRequests: any[] = [];
@@ -1368,38 +1369,6 @@ router.post('/invoices/:id/cancel-ewaybill', (req, res) => {
     inv.ewaybill.status = 'CANCELLED';
   }
   res.json({ message: 'E-Way Bill cancelled successfully', invoice: inv });
-});
-
-// WhatsApp Dispatch & Communication Logger
-router.post('/whatsapp/send', async (req, res) => {
-  try {
-    const { phone, message } = req.body;
-    const cleanPhone = (phone || '').replace(/[^0-9]/g, '');
-
-    try {
-      const adminUser = await prisma.user.findFirst();
-      await prisma.communicationLog.create({
-        data: {
-          type: 'WhatsApp',
-          direction: 'Outbound',
-          content: message,
-          createdById: adminUser ? adminUser.id : null
-        }
-      });
-    } catch (e) {
-      console.error('Failed to log WhatsApp communication:', e);
-    }
-
-    const whatsappUrl = `https://api.whatsapp.com/send?phone=${cleanPhone}&text=${encodeURIComponent(message)}`;
-    res.json({
-      success: true,
-      message: 'WhatsApp dispatched and logged in CRM communications',
-      whatsappUrl,
-      recipient: cleanPhone
-    });
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to dispatch WhatsApp message' });
-  }
 });
 
 // Financial Overview: Profit & Loss (P&L), Balance Sheet, Client Outstanding, 15-Day Overdue Alerts
@@ -5241,69 +5210,6 @@ router.post('/assets/post-depreciation', (req, res) => {
 });
 
 // ----------------------------------------------------------------------------
-// API ROUTES: POS RETAIL BILLING & SHIFT CLOSING
-// ----------------------------------------------------------------------------
-router.get('/pos/shift', (req, res) => {
-  const currentShift = enterprisePOSShifts[0];
-  res.json(currentShift);
-});
-
-router.post('/pos/checkout', (req, res) => {
-  const { items = [], tenderMethod = 'UPI', amountPaid = 0, customerPhone } = req.body;
-  const currentShift = enterprisePOSShifts[0];
-  
-  if (tenderMethod === 'Cash') currentShift.cashSales += Number(amountPaid) || 0;
-  else if (tenderMethod === 'UPI') currentShift.upiSales += Number(amountPaid) || 0;
-  else currentShift.cardSales += Number(amountPaid) || 0;
-  
-  currentShift.totalRevenue += Number(amountPaid) || 0;
-  currentShift.expectedDrawerCash = currentShift.openingCash + currentShift.cashSales - currentShift.cashExpenses;
-
-  // Record Stock movement for POS items
-  items.forEach((item: any) => {
-    enterpriseStockLedger.unshift({
-      id: `STK-${Date.now()}-${Math.random().toString().slice(2, 6)}`,
-      date: new Date().toISOString().split('T')[0],
-      itemId: item.id || 'ITEM-POS',
-      itemName: item.name || 'POS Retail Item',
-      sku: item.sku || 'SKU-POS',
-      warehouse: 'Bangalore Central Tech Hub',
-      inQty: 0,
-      outQty: item.qty || 1,
-      unitCost: item.price || 0,
-      totalValue: (item.qty || 1) * (item.price || 0),
-      runningQty: 10,
-      runningValue: 100000,
-      referenceVoucher: `POS-REC-${Date.now().toString().slice(-4)}`,
-      movementType: 'Sale'
-    });
-  });
-
-  res.json({
-    success: true,
-    receiptNo: `POS-${Date.now().toString().slice(-6)}`,
-    tenderMethod,
-    amountPaid,
-    shift: currentShift
-  });
-});
-
-router.post('/pos/close-shift', (req, res) => {
-  const { actualDrawerCash = 0 } = req.body;
-  const currentShift = enterprisePOSShifts[0];
-  currentShift.actualDrawerCash = Number(actualDrawerCash);
-  currentShift.cashVariance = Number(actualDrawerCash) - currentShift.expectedDrawerCash;
-  currentShift.status = 'Closed';
-  currentShift.closedAt = new Date().toISOString();
-
-  res.json({
-    success: true,
-    message: `Shift closed! Variance: ₹${currentShift.cashVariance}`,
-    shift: currentShift
-  });
-});
-
-// ----------------------------------------------------------------------------
 // API ROUTES: PERIOD LOCKING & NUMBERING SERIES
 // ----------------------------------------------------------------------------
 router.get('/admin/period-locks', (req, res) => {
@@ -5852,5 +5758,57 @@ router.delete('/accounting/fixed-assets/:id', (req, res) => {
   if (enterpriseAssetDepreciationSchedules.length === initial) return res.status(404).json({ error: 'Asset not found' });
   res.json({ success: true, message: 'Asset deleted successfully' });
 });
+
+// Register all ERP stores with SQLite Prisma persistence
+registerPersistedStore('erp', 'expenseClaimHeads', () => expenseClaimHeads, v => { expenseClaimHeads = v; });
+registerPersistedStore('erp', 'expenseApprovalPolicy', () => expenseApprovalPolicy, v => { expenseApprovalPolicy = v; });
+registerPersistedStore('erp', 'expenseClaims', () => expenseClaims, v => { expenseClaims = v; });
+registerPersistedStore('erp', 'tourAdvanceRequests', () => tourAdvanceRequests, v => { tourAdvanceRequests = v; });
+registerPersistedStore('erp', 'expensePaymentBatches', () => expensePaymentBatches, v => { expensePaymentBatches = v; });
+registerPersistedStore('erp', 'enterpriseInvoices', () => enterpriseInvoices, v => { enterpriseInvoices = v; });
+registerPersistedStore('erp', 'enterpriseOpexExpenses', () => enterpriseOpexExpenses, v => { enterpriseOpexExpenses = v; });
+registerPersistedStore('erp', 'enterpriseFixedAssets', () => enterpriseFixedAssets, v => { enterpriseFixedAssets = v; });
+registerPersistedStore('erp', 'enterpriseBankCapital', () => enterpriseBankCapital, v => { enterpriseBankCapital = v; });
+registerPersistedStore('erp', 'recurringBillingProfiles', () => recurringBillingProfiles, v => { recurringBillingProfiles = v; });
+registerPersistedStore('erp', 'enterprisePurchaseEntries', () => enterprisePurchaseEntries, v => { enterprisePurchaseEntries = v; });
+registerPersistedStore('erp', 'enterpriseSuppliers', () => enterpriseSuppliers, v => { enterpriseSuppliers = v; });
+registerPersistedStore('erp', 'enterpriseQuotations', () => enterpriseQuotations, v => { enterpriseQuotations = v; });
+registerPersistedStore('erp', 'enterprisePurchaseOrders', () => enterprisePurchaseOrders, v => { enterprisePurchaseOrders = v; });
+registerPersistedStore('erp', 'enterpriseDeliveryChallans', () => enterpriseDeliveryChallans, v => { enterpriseDeliveryChallans = v; });
+registerPersistedStore('erp', 'enterpriseGodownInventory', () => enterpriseGodownInventory, v => { enterpriseGodownInventory = v; });
+registerPersistedStore('erp', 'enterpriseGstr2bData', () => enterpriseGstr2bData, v => { enterpriseGstr2bData = v; });
+registerPersistedStore('erp', 'enterpriseBankAccounts', () => enterpriseBankAccounts, v => { enterpriseBankAccounts = v; });
+registerPersistedStore('erp', 'enterpriseBankReconciliation', () => enterpriseBankReconciliation, v => { enterpriseBankReconciliation = v; });
+registerPersistedStore('erp', 'enterpriseStockBatches', () => enterpriseStockBatches, v => { enterpriseStockBatches = v; });
+registerPersistedStore('erp', 'enterpriseCompanies', () => enterpriseCompanies, v => { enterpriseCompanies = v; });
+registerPersistedStore('erp', 'activeRemoteSessions', () => activeRemoteSessions, v => { activeRemoteSessions = v; });
+registerPersistedStore('erp', 'tallyEditLogs', () => tallyEditLogs, v => { tallyEditLogs = v; });
+registerPersistedStore('erp', 'enterpriseStockGroups', () => enterpriseStockGroups, v => { enterpriseStockGroups = v; });
+registerPersistedStore('erp', 'enterpriseStockUnits', () => enterpriseStockUnits, v => { enterpriseStockUnits = v; });
+registerPersistedStore('erp', 'enterpriseSalesOrders', () => enterpriseSalesOrders, v => { enterpriseSalesOrders = v; });
+registerPersistedStore('erp', 'enterpriseCreditNotes', () => enterpriseCreditNotes, v => { enterpriseCreditNotes = v; });
+registerPersistedStore('erp', 'enterprisePriceLists', () => enterprisePriceLists, v => { enterprisePriceLists = v; });
+registerPersistedStore('erp', 'enterprisePurchaseRequisitions', () => enterprisePurchaseRequisitions, v => { enterprisePurchaseRequisitions = v; });
+registerPersistedStore('erp', 'enterpriseDebitNotes', () => enterpriseDebitNotes, v => { enterpriseDebitNotes = v; });
+registerPersistedStore('erp', 'enterpriseBOMs', () => enterpriseBOMs, v => { enterpriseBOMs = v; });
+registerPersistedStore('erp', 'enterpriseManufacturingJournals', () => enterpriseManufacturingJournals, v => { enterpriseManufacturingJournals = v; });
+registerPersistedStore('erp', 'enterpriseLedgers', () => enterpriseLedgers, v => { enterpriseLedgers = v; });
+registerPersistedStore('erp', 'enterpriseCostCentres', () => enterpriseCostCentres, v => { enterpriseCostCentres = v; });
+registerPersistedStore('erp', 'enterpriseBudgets', () => enterpriseBudgets, v => { enterpriseBudgets = v; });
+registerPersistedStore('erp', 'enterpriseCheques', () => enterpriseCheques, v => { enterpriseCheques = v; });
+registerPersistedStore('erp', 'enterpriseContraVouchers', () => enterpriseContraVouchers, v => { enterpriseContraVouchers = v; });
+registerPersistedStore('erp', 'enterpriseCurrencies', () => enterpriseCurrencies, v => { enterpriseCurrencies = v; });
+registerPersistedStore('erp', 'enterpriseGenericVouchers', () => enterpriseGenericVouchers, v => { enterpriseGenericVouchers = v; });
+registerPersistedStore('erp', 'enterpriseTaxRules', () => enterpriseTaxRules, v => { enterpriseTaxRules = v; });
+registerPersistedStore('erp', 'enterpriseIMSInbox', () => enterpriseIMSInbox, v => { enterpriseIMSInbox = v; });
+registerPersistedStore('erp', 'enterpriseStockLedger', () => enterpriseStockLedger, v => { enterpriseStockLedger = v; });
+registerPersistedStore('erp', 'enterpriseAssetDepreciationSchedules', () => enterpriseAssetDepreciationSchedules, v => { enterpriseAssetDepreciationSchedules = v; });
+registerPersistedStore('erp', 'enterprisePOSShifts', () => enterprisePOSShifts, v => { enterprisePOSShifts = v; });
+registerPersistedStore('erp', 'enterprisePeriodLocks', () => enterprisePeriodLocks, v => { enterprisePeriodLocks = v; });
+registerPersistedStore('erp', 'enterpriseNumberingSeries', () => enterpriseNumberingSeries, v => { enterpriseNumberingSeries = v; });
+registerPersistedStore('erp', 'enterpriseGodownMasters', () => enterpriseGodownMasters, v => { enterpriseGodownMasters = v; });
+registerPersistedStore('erp', 'enterpriseStockTransferLogs', () => enterpriseStockTransferLogs, v => { enterpriseStockTransferLogs = v; });
+registerPersistedStore('erp', 'enterprisePayoutList', () => enterprisePayoutList, v => { enterprisePayoutList = v; });
+registerPersistedStore('erp', 'enterpriseBranchMasters', () => enterpriseBranchMasters, v => { enterpriseBranchMasters = v; });
 
 export default router;

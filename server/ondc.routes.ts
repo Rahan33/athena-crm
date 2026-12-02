@@ -73,7 +73,7 @@ router.post('/simulate-order', async (req, res) => {
     // Pick a random published product
     const published = await prisma.ondcListing.findMany({
       where: { isPublished: true },
-      include: { webProduct: { include: { posProduct: true } } }
+      include: { webProduct: { include: { product: true } } }
     });
 
     if (published.length === 0) {
@@ -100,10 +100,10 @@ router.post('/simulate-order', async (req, res) => {
         }
       });
 
-      // 2. Deduct PosProduct stock (Omnichannel)
-      if (randomOndc.webProduct.posProductId) {
-        await tx.posProduct.update({
-          where: { id: randomOndc.webProduct.posProductId },
+      // 2. Deduct unified Product stock (Omnichannel)
+      if (randomOndc.webProduct.productId) {
+        await tx.product.update({
+          where: { id: randomOndc.webProduct.productId },
           data: { stock: { decrement: qty } }
         });
       }

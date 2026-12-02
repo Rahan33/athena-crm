@@ -7,8 +7,8 @@ import crypto from 'crypto';
 // Standards: SOC 2 Type II, ISO 27001, GDPR
 // ==========================================
 
-const JWT_SECRET = process.env.JWT_SECRET || 'secret-key-for-teams';
-const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || '0123456789abcdef0123456789abcdef'; // 32-byte key
+import { JWT_SECRET, ENCRYPTION_KEY } from './env';
+
 const IV_LENGTH = 16;
 
 export interface SecurityAuditLog {

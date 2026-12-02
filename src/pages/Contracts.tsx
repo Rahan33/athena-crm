@@ -1,3 +1,0 @@
-import React from 'react';
-import { Scale, FileSignature, Clock } from 'lucide-react';
-export default function Contracts() { return <div className="p-8"><h1 className="text-2xl font-bold mb-4"><Scale className="inline mr-2 text-slate-700"/>Contract Lifecycle Management</h1><div className="bg-white p-6 border border-gray-200 rounded-xl shadow-sm"><div className="flex items-center justify-between p-4 bg-amber-50 rounded-lg border border-amber-200"><div className="flex gap-4 items-center"><FileSignature className="text-amber-600"/><div className="font-bold text-amber-900">Enterprise SLA - Acme Corp</div></div><div className="text-amber-700 font-bold text-sm flex items-center gap-1"><Clock className="w-4 h-4"/> Expires in 14 days</div></div></div></div>; }

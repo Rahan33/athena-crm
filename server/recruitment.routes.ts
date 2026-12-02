@@ -1,14 +1,20 @@
 import express from 'express';
+import { PrismaClient } from '@prisma/client';
+import { parseResumeWithAI } from './ai.service';
 
 const router = express.Router();
+const prisma = new PrismaClient();
 
-// ==========================================
-// IN-MEMORY DATA STORE INITIALIZED TO ZERO
-// ==========================================
+function parseJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
 
-let requisitions: any[] = [];
-
-let sourcingChannels = [
+const DEFAULT_CHANNELS = [
   { id: 'SC-1', name: 'LinkedIn Recruiter', type: 'Job Board', candidatesCount: 0, costSpent: 0, hiredCount: 0, efficiencyScore: 0 },
   { id: 'SC-2', name: 'Employee Referrals', type: 'Internal', candidatesCount: 0, costSpent: 0, hiredCount: 0, efficiencyScore: 0 },
   { id: 'SC-3', name: 'Indeed Sponsored', type: 'Job Board', candidatesCount: 0, costSpent: 0, hiredCount: 0, efficiencyScore: 0 },
@@ -16,13 +22,7 @@ let sourcingChannels = [
   { id: 'SC-5', name: 'Campus & Tech Talks', type: 'Events', candidatesCount: 0, costSpent: 0, hiredCount: 0, efficiencyScore: 0 }
 ];
 
-let sourcingCampaigns: any[] = [];
-
-let candidates: any[] = [];
-
-let communications: any[] = [];
-
-let communicationTemplates = [
+const DEFAULT_COMM_TEMPLATES = [
   {
     id: 'TPL-1',
     title: 'Round 1 Initial Recruiter Screen',
@@ -60,52 +60,122 @@ let communicationTemplates = [
   }
 ];
 
-let backgroundScreenings: any[] = [];
+async function ensureChannelsSeeded() {
+  const count = await prisma.sourcingChannel.count();
+  if (count === 0) {
+    for (const c of DEFAULT_CHANNELS) {
+      await prisma.sourcingChannel.create({ data: c });
+    }
+  }
+}
 
-let offerLetters: any[] = [];
+async function ensureCommTemplatesSeeded() {
+  const count = await prisma.communicationTemplate.count();
+  if (count === 0) {
+    for (const t of DEFAULT_COMM_TEMPLATES) {
+      await prisma.communicationTemplate.create({ data: t });
+    }
+  }
+}
+
+function formatCandidate(c: any) {
+  return {
+    id: c.id,
+    name: c.name,
+    email: c.email,
+    phone: c.phone,
+    currentRole: c.currentRole,
+    currentCompany: c.currentCompany,
+    experienceYears: c.experienceYears,
+    education: c.education,
+    requisitionId: c.requisitionId,
+    targetRole: c.targetRole,
+    source: c.source,
+    sourceChannelId: c.sourceChannelId,
+    atsScore: c.atsScore,
+    stage: c.stage,
+    skills: parseJson(c.skillsJson, []),
+    statusNote: c.statusNote,
+    resumeSummary: c.resumeSummary,
+    aiAnalysis: parseJson(c.aiAnalysisJson, null),
+    createdAt: c.createdAt
+  };
+}
+
+function formatCampaign(c: any) {
+  return {
+    ...c,
+    channels: parseJson(c.channelsJson, [])
+  };
+}
+
+function formatScreening(s: any) {
+  return {
+    ...s,
+    checks: parseJson(s.checksJson, [])
+  };
+}
 
 // ==========================================
 // 1. REQUISITION ROUTES
 // ==========================================
 
-router.get('/requisitions', (req, res) => {
-  res.json(requisitions);
+router.get('/requisitions', async (req, res) => {
+  const rows = await prisma.recruitmentRequisition.findMany({ orderBy: { createdAt: 'desc' } });
+  res.json(rows);
 });
 
-router.post('/requisitions', (req, res) => {
+router.post('/requisitions', async (req, res) => {
   const { title, department, hiringManager, positionsCount, employmentType, location, salaryMin, salaryMax, priority, description, targetDate } = req.body;
-  const newReq = {
-    id: `REQ-2026-${String(requisitions.length + 1).padStart(3, '0')}`,
-    title,
-    department: department || 'Engineering',
-    hiringManager: hiringManager || 'HR Admin',
-    positionsCount: Number(positionsCount) || 1,
-    filledCount: 0,
-    employmentType: employmentType || 'Full-time',
-    location: location || 'Remote',
-    salaryMin: Number(salaryMin) || 80000,
-    salaryMax: Number(salaryMax) || 120000,
-    priority: priority || 'Normal',
-    status: 'Approved',
-    targetDate: targetDate || '2026-11-30',
-    description: description || '',
-    createdAt: new Date().toISOString()
-  };
-  requisitions.unshift(newReq);
-  res.status(201).json(newReq);
+  const count = await prisma.recruitmentRequisition.count();
+  const created = await prisma.recruitmentRequisition.create({
+    data: {
+      id: `REQ-2026-${String(count + 1).padStart(3, '0')}-${Date.now().toString().slice(-3)}`,
+      title: title || 'New Role',
+      department: department || 'Engineering',
+      hiringManager: hiringManager || 'HR Admin',
+      positionsCount: Number(positionsCount) || 1,
+      filledCount: 0,
+      employmentType: employmentType || 'Full-time',
+      location: location || 'Remote',
+      salaryMin: Number(salaryMin) || 80000,
+      salaryMax: Number(salaryMax) || 120000,
+      priority: priority || 'Normal',
+      status: 'Approved',
+      targetDate: targetDate || '2026-11-30',
+      description: description || ''
+    }
+  });
+  res.status(201).json(created);
 });
 
-router.put('/requisitions/:id', (req, res) => {
-  const { id } = req.params;
-  const index = requisitions.findIndex(r => r.id === id);
-  if (index === -1) return res.status(404).json({ error: 'Requisition not found' });
-  requisitions[index] = { ...requisitions[index], ...req.body };
-  res.json(requisitions[index]);
+router.put('/requisitions/:id', async (req, res) => {
+  const existing = await prisma.recruitmentRequisition.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Requisition not found' });
+  const { title, department, hiringManager, positionsCount, filledCount, employmentType, location, salaryMin, salaryMax, priority, status, targetDate, description } = req.body;
+  const updated = await prisma.recruitmentRequisition.update({
+    where: { id: req.params.id },
+    data: {
+      ...(title !== undefined ? { title } : {}),
+      ...(department !== undefined ? { department } : {}),
+      ...(hiringManager !== undefined ? { hiringManager } : {}),
+      ...(positionsCount !== undefined ? { positionsCount: Number(positionsCount) } : {}),
+      ...(filledCount !== undefined ? { filledCount: Number(filledCount) } : {}),
+      ...(employmentType !== undefined ? { employmentType } : {}),
+      ...(location !== undefined ? { location } : {}),
+      ...(salaryMin !== undefined ? { salaryMin: Number(salaryMin) } : {}),
+      ...(salaryMax !== undefined ? { salaryMax: Number(salaryMax) } : {}),
+      ...(priority !== undefined ? { priority } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(targetDate !== undefined ? { targetDate } : {}),
+      ...(description !== undefined ? { description } : {})
+    }
+  });
+  res.json(updated);
 });
 
-router.delete('/requisitions/:id', (req, res) => {
-  const { id } = req.params;
-  requisitions = requisitions.filter(r => r.id !== id);
+router.delete('/requisitions/:id', async (req, res) => {
+  await prisma.recruitmentRequisition.deleteMany({ where: { id: req.params.id } });
   res.json({ success: true, message: 'Requisition deleted' });
 });
 
@@ -113,109 +183,157 @@ router.delete('/requisitions/:id', (req, res) => {
 // 2. CANDIDATE SOURCING ROUTES
 // ==========================================
 
-router.get('/sourcing/channels', (req, res) => {
-  res.json(sourcingChannels);
+router.get('/sourcing/channels', async (req, res) => {
+  await ensureChannelsSeeded();
+  const rows = await prisma.sourcingChannel.findMany();
+  res.json(rows);
 });
 
-router.get('/sourcing/campaigns', (req, res) => {
-  res.json(sourcingCampaigns);
+router.get('/sourcing/campaigns', async (req, res) => {
+  const rows = await prisma.sourcingCampaign.findMany();
+  res.json(rows.map(formatCampaign));
 });
 
-router.post('/sourcing/candidates', (req, res) => {
+router.post('/sourcing/candidates', async (req, res) => {
+  await ensureChannelsSeeded();
   const { name, email, phone, currentRole, currentCompany, experienceYears, requisitionId, source, skills, notes, resumeSummary } = req.body;
-  const newCandidate = {
-    id: `CAN-${String(candidates.length + 1).padStart(3, '0')}`,
+  const count = await prisma.recruitmentCandidate.count();
+  const firstReq = requisitionId
+    ? await prisma.recruitmentRequisition.findUnique({ where: { id: requisitionId } })
+    : await prisma.recruitmentRequisition.findFirst();
+
+  const skillArr = Array.isArray(skills) ? skills : (skills ? skills.split(',').map((s: string) => s.trim()).filter(Boolean) : ['General']);
+  const created = await prisma.recruitmentCandidate.create({
+    data: {
+      id: `CAN-${String(count + 1).padStart(3, '0')}-${Date.now().toString().slice(-3)}`,
+      name: name || 'Candidate',
+      email: email || 'candidate@example.com',
+      phone: phone || '',
+      currentRole: currentRole || 'Candidate',
+      currentCompany: currentCompany || 'Independent',
+      experienceYears: Number(experienceYears) || 3,
+      education: 'University Degree',
+      requisitionId: requisitionId || (firstReq?.id || 'REQ-2026-001'),
+      targetRole: firstReq?.title || 'Open Position',
+      source: source || 'LinkedIn Recruiter',
+      sourceChannelId: 'SC-1',
+      atsScore: Math.min(96, 75 + skillArr.length * 3),
+      stage: 'Sourced',
+      skillsJson: JSON.stringify(skillArr),
+      statusNote: notes || 'Sourced candidate added to active talent pipeline.',
+      resumeSummary: resumeSummary || 'Candidate sourced through talent acquisition outreach.'
+    }
+  });
+
+  if (source) {
+    await prisma.sourcingChannel.updateMany({
+      where: { name: source },
+      data: { candidatesCount: { increment: 1 } }
+    }).catch(() => null);
+  }
+
+  res.status(201).json(formatCandidate(created));
+});
+
+router.post('/sourcing/campaigns', async (req, res) => {
+  const { name, requisitionId, channels, budget, startDate, endDate } = req.body;
+  const created = await prisma.sourcingCampaign.create({
+    data: {
+      id: `CMP-${Math.floor(100 + Math.random() * 900)}-${Date.now().toString().slice(-3)}`,
+      name: name || 'Sourcing Campaign',
+      requisitionId: requisitionId || null,
+      channelsJson: JSON.stringify(channels || ['LinkedIn Recruiter']),
+      budget: Number(budget) || 2000,
+      status: 'Active',
+      startDate: startDate || new Date().toISOString().split('T')[0],
+      endDate: endDate || '2026-12-31'
+    }
+  });
+  res.status(201).json(formatCampaign(created));
+});
+
+// ==========================================
+// 3. RESUME MANAGEMENT ROUTES (WITH MULTI-PROVIDER AI)
+// ==========================================
+
+router.get('/resumes', async (req, res) => {
+  const rows = await prisma.recruitmentCandidate.findMany({ orderBy: { createdAt: 'desc' } });
+  res.json(rows.map(formatCandidate));
+});
+
+router.post('/resumes/parse', async (req, res) => {
+  const { name, email, targetRole, skills, experienceYears, summaryText, rawResumeText, provider, model, apiKey } = req.body;
+  const count = await prisma.recruitmentCandidate.count();
+  const firstReq = await prisma.recruitmentRequisition.findFirst();
+
+  const { parsed, aiMeta } = await parseResumeWithAI({
     name,
     email,
-    phone: phone || '',
-    currentRole: currentRole || 'Candidate',
-    currentCompany: currentCompany || 'Independent',
-    experienceYears: Number(experienceYears) || 3,
-    education: 'University Degree',
-    requisitionId: requisitionId || (requisitions[0]?.id || 'REQ-2026-001'),
-    targetRole: requisitions.find(r => r.id === requisitionId)?.title || 'Open Position',
-    source: source || 'LinkedIn Recruiter',
-    sourceChannelId: 'SC-1',
-    atsScore: Math.floor(Math.random() * 20) + 80,
-    stage: 'Sourced',
-    skills: Array.isArray(skills) ? skills : (skills ? skills.split(',').map((s: string) => s.trim()) : ['General']),
-    statusNote: notes || 'Sourced candidate added to active talent pipeline.',
-    resumeSummary: resumeSummary || 'Candidate sourced through talent acquisition outreach.',
-    createdAt: new Date().toISOString()
-  };
-  candidates.unshift(newCandidate);
+    targetRole,
+    skills,
+    experienceYears,
+    summaryText,
+    rawResumeText,
+    provider,
+    model,
+    apiKey
+  });
 
-  // Update channel stats
-  const ch = sourcingChannels.find(c => c.name === source);
-  if (ch) ch.candidatesCount += 1;
+  const created = await prisma.recruitmentCandidate.create({
+    data: {
+      id: `CAN-${String(count + 1).padStart(3, '0')}-${Date.now().toString().slice(-3)}`,
+      name: parsed.name || name || 'Parsed Candidate',
+      email: parsed.email || email || 'candidate@example.com',
+      phone: parsed.phone || '+91 98000 00000',
+      currentRole: parsed.currentRole || targetRole || 'Software Professional',
+      currentCompany: parsed.currentCompany || 'Previous Employer',
+      experienceYears: Number(parsed.experienceYears ?? experienceYears) || 4,
+      education: parsed.education || 'B.S. in Computer Science',
+      requisitionId: firstReq?.id || 'REQ-2026-001',
+      targetRole: targetRole || parsed.currentRole || 'Senior Engineer',
+      source: 'Direct Upload',
+      sourceChannelId: 'SC-2',
+      atsScore: Number(parsed.atsScore) || 85,
+      stage: 'Applied',
+      skillsJson: JSON.stringify(Array.isArray(parsed.skills) ? parsed.skills : []),
+      statusNote: aiMeta.live
+        ? `Parsed & scored by ${aiMeta.provider} (${aiMeta.model})`
+        : 'Resume parsed and scored via ATS engine.',
+      resumeSummary: parsed.resumeSummary || summaryText || 'Parsed candidate profile.',
+      aiAnalysisJson: JSON.stringify({ ...aiMeta, strengths: parsed.strengths, recommendation: parsed.recommendation })
+    }
+  });
 
-  res.status(201).json(newCandidate);
+  res.status(201).json(formatCandidate(created));
 });
 
-router.post('/sourcing/campaigns', (req, res) => {
-  const { name, requisitionId, channels, budget, startDate, endDate } = req.body;
-  const newCmp = {
-    id: `CMP-${Math.floor(100 + Math.random() * 900)}`,
-    name,
-    requisitionId,
-    channels: channels || ['LinkedIn Recruiter'],
-    budget: Number(budget) || 2000,
-    spent: 0,
-    leadsGenerated: 0,
-    qualifiedLeads: 0,
-    status: 'Active',
-    startDate: startDate || new Date().toISOString().split('T')[0],
-    endDate: endDate || '2026-12-31'
-  };
-  sourcingCampaigns.unshift(newCmp);
-  res.status(201).json(newCmp);
+router.put('/resumes/:id', async (req, res) => {
+  const existing = await prisma.recruitmentCandidate.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Candidate not found' });
+  const { name, email, phone, targetRole, currentRole, currentCompany, experienceYears, education, skills, atsScore, stage, resumeSummary, statusNote } = req.body;
+  const updated = await prisma.recruitmentCandidate.update({
+    where: { id: req.params.id },
+    data: {
+      ...(name !== undefined ? { name } : {}),
+      ...(email !== undefined ? { email } : {}),
+      ...(phone !== undefined ? { phone } : {}),
+      ...(targetRole !== undefined ? { targetRole } : {}),
+      ...(currentRole !== undefined ? { currentRole } : {}),
+      ...(currentCompany !== undefined ? { currentCompany } : {}),
+      ...(experienceYears !== undefined ? { experienceYears: Number(experienceYears) } : {}),
+      ...(education !== undefined ? { education } : {}),
+      ...(skills !== undefined ? { skillsJson: JSON.stringify(Array.isArray(skills) ? skills : String(skills).split(',').map(s => s.trim()).filter(Boolean)) } : {}),
+      ...(atsScore !== undefined ? { atsScore: Number(atsScore) } : {}),
+      ...(stage !== undefined ? { stage } : {}),
+      ...(resumeSummary !== undefined ? { resumeSummary } : {}),
+      ...(statusNote !== undefined ? { statusNote } : {})
+    }
+  });
+  res.json(formatCandidate(updated));
 });
 
-// ==========================================
-// 3. RESUME MANAGEMENT ROUTES
-// ==========================================
-
-router.get('/resumes', (req, res) => {
-  res.json(candidates);
-});
-
-router.post('/resumes/parse', (req, res) => {
-  const { name, email, targetRole, skills, experienceYears, summaryText } = req.body;
-  const parsedCandidate = {
-    id: `CAN-${String(candidates.length + 1).padStart(3, '0')}`,
-    name: name || 'Parsed Candidate',
-    email: email || 'candidate@example.com',
-    phone: '+1 (555) 019-2831',
-    currentRole: targetRole || 'Software Professional',
-    currentCompany: 'Previous Employer',
-    experienceYears: Number(experienceYears) || 4,
-    education: 'B.S. in Computer Science',
-    requisitionId: requisitions[0]?.id || 'REQ-2026-001',
-    targetRole: targetRole || 'Senior Engineer',
-    source: 'Direct Upload',
-    sourceChannelId: 'SC-2',
-    atsScore: Math.floor(Math.random() * 15) + 85,
-    stage: 'Applied',
-    skills: Array.isArray(skills) ? skills : ['React', 'TypeScript', 'Node.js', 'API Design'],
-    statusNote: 'Resume uploaded and parsed via ATS engine.',
-    resumeSummary: summaryText || 'Parsed candidate profile with extensive software development lifecycle expertise.',
-    createdAt: new Date().toISOString()
-  };
-  candidates.unshift(parsedCandidate);
-  res.status(201).json(parsedCandidate);
-});
-
-router.put('/resumes/:id', (req, res) => {
-  const { id } = req.params;
-  const index = candidates.findIndex(c => c.id === id);
-  if (index === -1) return res.status(404).json({ error: 'Candidate not found' });
-  candidates[index] = { ...candidates[index], ...req.body };
-  res.json(candidates[index]);
-});
-
-router.delete('/resumes/:id', (req, res) => {
-  const { id } = req.params;
-  candidates = candidates.filter(c => c.id !== id);
+router.delete('/resumes/:id', async (req, res) => {
+  await prisma.recruitmentCandidate.deleteMany({ where: { id: req.params.id } });
   res.json({ success: true, message: 'Resume candidate profile deleted' });
 });
 
@@ -223,165 +341,202 @@ router.delete('/resumes/:id', (req, res) => {
 // 4. CANDIDATE COMMUNICATION ROUTES
 // ==========================================
 
-router.get('/communications', (req, res) => {
-  res.json(communications);
+router.get('/communications', async (req, res) => {
+  const rows = await prisma.candidateCommunication.findMany({ orderBy: { sentAt: 'desc' } });
+  res.json(rows);
 });
 
-router.get('/communications/templates', (req, res) => {
-  res.json(communicationTemplates);
+router.get('/communications/templates', async (req, res) => {
+  await ensureCommTemplatesSeeded();
+  const rows = await prisma.communicationTemplate.findMany();
+  res.json(rows);
 });
 
-router.post('/communications', (req, res) => {
+router.post('/communications', async (req, res) => {
   const { candidateId, candidateName, candidateEmail, type, subject, content, sender } = req.body;
-  const newComm = {
-    id: `COMM-${String(communications.length + 1).padStart(3, '0')}`,
-    candidateId,
-    candidateName: candidateName || 'Candidate',
-    candidateEmail: candidateEmail || 'candidate@mail.com',
-    type: type || 'Email',
-    subject,
-    content,
-    sender: sender || 'Athena HR Talent Team',
-    status: 'Delivered',
-    sentAt: new Date().toISOString()
-  };
-  communications.unshift(newComm);
-  res.status(201).json(newComm);
+  const count = await prisma.candidateCommunication.count();
+  const created = await prisma.candidateCommunication.create({
+    data: {
+      id: `COMM-${String(count + 1).padStart(3, '0')}-${Date.now().toString().slice(-3)}`,
+      candidateId: candidateId || null,
+      candidateName: candidateName || 'Candidate',
+      candidateEmail: candidateEmail || 'candidate@mail.com',
+      type: type || 'Email',
+      subject: subject || '',
+      content: content || '',
+      sender: sender || 'Athena HR Talent Team',
+      status: 'Delivered'
+    }
+  });
+  res.status(201).json(created);
 });
 
 // ==========================================
 // 5. BACKGROUND SCREENING ROUTES
 // ==========================================
 
-router.get('/screening', (req, res) => {
-  res.json(backgroundScreenings);
+router.get('/screening', async (req, res) => {
+  const rows = await prisma.backgroundScreening.findMany();
+  res.json(rows.map(formatScreening));
 });
 
-router.post('/screening', (req, res) => {
+router.post('/screening', async (req, res) => {
   const { candidateId, candidateName, position, department, provider, packageType, notes } = req.body;
-  const newScreening = {
-    id: `BGC-2026-${String(backgroundScreenings.length + 1).padStart(3, '0')}`,
-    candidateId: candidateId || 'CAN-NEW',
-    candidateName: candidateName || 'Candidate',
-    position: position || 'Open Role',
-    department: department || 'Engineering',
-    provider: provider || 'Checkr Enterprise',
-    packageType: packageType || 'Comprehensive Verification',
-    submittedDate: new Date().toISOString().split('T')[0],
-    completedDate: null,
-    status: 'In Progress',
-    checks: [
-      { name: 'SSN & Identity Trace', status: 'Passed', detail: 'Identity verified' },
-      { name: 'National Criminal History', status: 'Passed', detail: 'No adverse records' },
-      { name: 'Prior Employment (Past 5 Years)', status: 'In Progress', detail: 'Verification in progress' },
-      { name: 'Highest Degree Credential', status: 'In Progress', detail: 'University registry contact initiated' },
-      { name: 'Professional Reference Checks', status: 'Pending', detail: 'Contact forms sent' },
-      { name: 'Standard 10-Panel Drug Screen', status: 'Pending', detail: 'Clinic requisition issued' }
-    ],
-    notes: notes || 'Verification package initiated with secure candidate consent link.'
-  };
-  backgroundScreenings.unshift(newScreening);
+  const count = await prisma.backgroundScreening.count();
+  const defaultChecks = [
+    { name: 'SSN & Identity Trace', status: 'Passed', detail: 'Identity verified' },
+    { name: 'National Criminal History', status: 'Passed', detail: 'No adverse records' },
+    { name: 'Prior Employment (Past 5 Years)', status: 'In Progress', detail: 'Verification in progress' },
+    { name: 'Highest Degree Credential', status: 'In Progress', detail: 'University registry contact initiated' },
+    { name: 'Professional Reference Checks', status: 'Pending', detail: 'Contact forms sent' },
+    { name: 'Standard 10-Panel Drug Screen', status: 'Pending', detail: 'Clinic requisition issued' }
+  ];
 
-  // Update candidate stage if matching
-  const cand = candidates.find(c => c.id === candidateId || c.name === candidateName);
-  if (cand) {
-    cand.stage = 'Screening';
+  const created = await prisma.backgroundScreening.create({
+    data: {
+      id: `BGC-2026-${String(count + 1).padStart(3, '0')}-${Date.now().toString().slice(-3)}`,
+      candidateId: candidateId || 'CAN-NEW',
+      candidateName: candidateName || 'Candidate',
+      position: position || 'Open Role',
+      department: department || 'Engineering',
+      provider: provider || 'Checkr Enterprise',
+      packageType: packageType || 'Comprehensive Verification',
+      submittedDate: new Date().toISOString().split('T')[0],
+      status: 'In Progress',
+      checksJson: JSON.stringify(defaultChecks),
+      notes: notes || 'Verification package initiated with secure candidate consent link.'
+    }
+  });
+
+  if (candidateId) {
+    await prisma.recruitmentCandidate.updateMany({
+      where: { id: candidateId },
+      data: { stage: 'Screening' }
+    }).catch(() => null);
+  } else if (candidateName) {
+    await prisma.recruitmentCandidate.updateMany({
+      where: { name: candidateName },
+      data: { stage: 'Screening' }
+    }).catch(() => null);
   }
 
-  res.status(201).json(newScreening);
+  res.status(201).json(formatScreening(created));
 });
 
-router.put('/screening/:id/status', (req, res) => {
-  const { id } = req.params;
+router.put('/screening/:id/status', async (req, res) => {
+  const existing = await prisma.backgroundScreening.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Screening not found' });
   const { status, notes } = req.body;
-  const item = backgroundScreenings.find(b => b.id === id);
-  if (!item) return res.status(404).json({ error: 'Screening not found' });
-  if (status) item.status = status;
-  if (notes) item.notes = notes;
-  if (status === 'Verified') item.completedDate = new Date().toISOString().split('T')[0];
-  res.json(item);
+  const updated = await prisma.backgroundScreening.update({
+    where: { id: req.params.id },
+    data: {
+      ...(status ? { status } : {}),
+      ...(notes ? { notes } : {}),
+      ...(status === 'Verified' ? { completedDate: new Date().toISOString().split('T')[0] } : {})
+    }
+  });
+  res.json(formatScreening(updated));
 });
 
 // ==========================================
 // 6. OFFER LETTER ROUTES
 // ==========================================
 
-router.get('/offers', (req, res) => {
-  res.json(offerLetters);
+router.get('/offers', async (req, res) => {
+  const rows = await prisma.offerLetter.findMany();
+  res.json(rows);
 });
 
-router.post('/offers', (req, res) => {
+router.post('/offers', async (req, res) => {
   const { candidateId, candidateName, requisitionId, positionTitle, department, hiringManager, baseSalary, signOnBonus, annualBonusPercentage, equityShares, startDate, expirationDate, benefitsSummary } = req.body;
-  const newOffer = {
-    id: `OFF-2026-${String(offerLetters.length + 1).padStart(3, '0')}`,
-    candidateId: candidateId || 'CAN-NEW',
-    candidateName: candidateName || 'Candidate',
-    requisitionId: requisitionId || 'REQ-2026-001',
-    positionTitle: positionTitle || 'Role',
-    department: department || 'Engineering',
-    hiringManager: hiringManager || 'HR Manager',
-    baseSalary: Number(baseSalary) || 120000,
-    signOnBonus: Number(signOnBonus) || 0,
-    annualBonusPercentage: Number(annualBonusPercentage) || 10,
-    equityShares: Number(equityShares) || 5000,
-    startDate: startDate || '2026-11-01',
-    expirationDate: expirationDate || '2026-10-15',
-    status: 'Sent',
-    benefitsSummary: benefitsSummary || 'Comprehensive Healthcare, 401(k) Match, Unlimited PTO, Equity Options.',
-    createdDate: new Date().toISOString().split('T')[0],
-    eSignatureTrackingId: `DS-${Math.floor(1000000 + Math.random() * 9000000)}`,
-    signedDate: null
-  };
-  offerLetters.unshift(newOffer);
+  const count = await prisma.offerLetter.count();
+  const created = await prisma.offerLetter.create({
+    data: {
+      id: `OFF-2026-${String(count + 1).padStart(3, '0')}-${Date.now().toString().slice(-3)}`,
+      candidateId: candidateId || 'CAN-NEW',
+      candidateName: candidateName || 'Candidate',
+      requisitionId: requisitionId || 'REQ-2026-001',
+      positionTitle: positionTitle || 'Role',
+      department: department || 'Engineering',
+      hiringManager: hiringManager || 'HR Manager',
+      baseSalary: Number(baseSalary) || 120000,
+      signOnBonus: Number(signOnBonus) || 0,
+      annualBonusPercentage: Number(annualBonusPercentage) || 10,
+      equityShares: Number(equityShares) || 5000,
+      startDate: startDate || '2026-11-01',
+      expirationDate: expirationDate || '2026-10-15',
+      status: 'Sent',
+      benefitsSummary: benefitsSummary || 'Comprehensive Healthcare, 401(k) Match, Unlimited PTO, Equity Options.',
+      createdDate: new Date().toISOString().split('T')[0],
+      eSignatureTrackingId: `DS-${Math.floor(1000000 + Math.random() * 9000000)}`
+    }
+  });
 
-  // Update candidate stage to Offer
-  const cand = candidates.find(c => c.id === candidateId || c.name === candidateName);
-  if (cand) {
-    cand.stage = 'Offer';
+  if (candidateId) {
+    await prisma.recruitmentCandidate.updateMany({ where: { id: candidateId }, data: { stage: 'Offer' } }).catch(() => null);
+  } else if (candidateName) {
+    await prisma.recruitmentCandidate.updateMany({ where: { name: candidateName }, data: { stage: 'Offer' } }).catch(() => null);
   }
 
-  res.status(201).json(newOffer);
+  res.status(201).json(created);
 });
 
-router.put('/offers/:id/status', (req, res) => {
-  const { id } = req.params;
+router.put('/offers/:id/status', async (req, res) => {
+  const existing = await prisma.offerLetter.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Offer not found' });
   const { status } = req.body;
-  const offer = offerLetters.find(o => o.id === id);
-  if (!offer) return res.status(404).json({ error: 'Offer not found' });
-  offer.status = status;
+  const updated = await prisma.offerLetter.update({
+    where: { id: req.params.id },
+    data: {
+      status,
+      ...(status === 'Accepted' ? { signedDate: new Date().toISOString().split('T')[0] } : {})
+    }
+  });
   if (status === 'Accepted') {
-    offer.signedDate = new Date().toISOString().split('T')[0];
-    const cand = candidates.find(c => c.id === offer.candidateId);
-    if (cand) cand.stage = 'Hired';
+    await prisma.recruitmentCandidate.updateMany({
+      where: { id: existing.candidateId },
+      data: { stage: 'Hired' }
+    }).catch(() => null);
   }
-  res.json(offer);
+  res.json(updated);
 });
 
 // ==========================================
 // 7. HIRING WORKFLOW (ATS STAGES)
 // ==========================================
 
-router.get('/workflow', (req, res) => {
+router.get('/workflow', async (req, res) => {
+  const rows = await prisma.recruitmentCandidate.findMany({ orderBy: { createdAt: 'desc' } });
   res.json({
     stages: ['Sourced', 'Applied', 'Screened', 'Interview', 'Screening', 'Offer', 'Hired'],
-    candidates: candidates
+    candidates: rows.map(formatCandidate)
   });
 });
 
-router.put('/workflow/:id/stage', (req, res) => {
-  const { id } = req.params;
+router.put('/workflow/:id/stage', async (req, res) => {
+  const existing = await prisma.recruitmentCandidate.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Candidate not found' });
   const { stage } = req.body;
-  const candidate = candidates.find(c => c.id === id);
-  if (!candidate) return res.status(404).json({ error: 'Candidate not found' });
-  candidate.stage = stage;
-  res.json(candidate);
+  const updated = await prisma.recruitmentCandidate.update({
+    where: { id: req.params.id },
+    data: { stage }
+  });
+  res.json(formatCandidate(updated));
 });
 
 // ==========================================
 // 8. ADVANCED ANALYTICS
 // ==========================================
 
-router.get('/analytics', (req, res) => {
+router.get('/analytics', async (req, res) => {
+  await ensureChannelsSeeded();
+  const [requisitions, candidates, offerLetters, sourcingChannels] = await Promise.all([
+    prisma.recruitmentRequisition.findMany(),
+    prisma.recruitmentCandidate.findMany(),
+    prisma.offerLetter.findMany(),
+    prisma.sourcingChannel.findMany()
+  ]);
+
   const totalRequisitions = requisitions.length;
   const openRequisitions = requisitions.filter(r => r.status === 'Approved' && r.filledCount < r.positionsCount).length;
   const totalCandidates = candidates.length;
@@ -409,7 +564,7 @@ router.get('/analytics', (req, res) => {
       { stage: 'Interviews', count: candidates.filter(c => c.stage === 'Interview').length, conversion: 0 },
       { stage: 'Background Screening', count: candidates.filter(c => c.stage === 'Screening').length, conversion: 0 },
       { stage: 'Offers Extended', count: candidates.filter(c => c.stage === 'Offer').length, conversion: 0 },
-      { stage: 'Hired & Onboarded', count: candidates.filter(c => c.stage === 'Hired').length, conversion: 0 }
+      { stage: 'Hired & Onboarded', count: hiredCandidates, conversion: 0 }
     ],
     timeToHireByDepartment: [
       { department: 'Engineering', avgDays: 0 },
@@ -438,96 +593,147 @@ router.get('/analytics', (req, res) => {
 });
 
 // Candidates CRUD
-router.put('/sourcing/candidates/:id', (req, res) => {
-  const { id } = req.params;
-  const index = candidates.findIndex(c => c.id === id);
-  if (index === -1) return res.status(404).json({ error: 'Candidate not found' });
-  candidates[index] = { ...candidates[index], ...req.body };
-  res.json(candidates[index]);
+router.put('/sourcing/candidates/:id', async (req, res) => {
+  const existing = await prisma.recruitmentCandidate.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Candidate not found' });
+  const { name, email, phone, currentRole, currentCompany, experienceYears, skills, stage, statusNote, resumeSummary } = req.body;
+  const updated = await prisma.recruitmentCandidate.update({
+    where: { id: req.params.id },
+    data: {
+      ...(name !== undefined ? { name } : {}),
+      ...(email !== undefined ? { email } : {}),
+      ...(phone !== undefined ? { phone } : {}),
+      ...(currentRole !== undefined ? { currentRole } : {}),
+      ...(currentCompany !== undefined ? { currentCompany } : {}),
+      ...(experienceYears !== undefined ? { experienceYears: Number(experienceYears) } : {}),
+      ...(skills !== undefined ? { skillsJson: JSON.stringify(Array.isArray(skills) ? skills : String(skills).split(',').map(s => s.trim()).filter(Boolean)) } : {}),
+      ...(stage !== undefined ? { stage } : {}),
+      ...(statusNote !== undefined ? { statusNote } : {}),
+      ...(resumeSummary !== undefined ? { resumeSummary } : {})
+    }
+  });
+  res.json(formatCandidate(updated));
 });
 
-router.delete('/sourcing/candidates/:id', (req, res) => {
-  const { id } = req.params;
-  candidates = candidates.filter(c => c.id !== id);
+router.delete('/sourcing/candidates/:id', async (req, res) => {
+  await prisma.recruitmentCandidate.deleteMany({ where: { id: req.params.id } });
   res.json({ success: true, message: 'Candidate deleted' });
 });
 
 // Campaigns CRUD
-router.put('/sourcing/campaigns/:id', (req, res) => {
-  const { id } = req.params;
-  const index = sourcingCampaigns.findIndex(c => c.id === id);
-  if (index === -1) return res.status(404).json({ error: 'Campaign not found' });
-  sourcingCampaigns[index] = { ...sourcingCampaigns[index], ...req.body };
-  res.json(sourcingCampaigns[index]);
+router.put('/sourcing/campaigns/:id', async (req, res) => {
+  const existing = await prisma.sourcingCampaign.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Campaign not found' });
+  const { name, status, budget, spent, leadsGenerated, qualifiedLeads, channels } = req.body;
+  const updated = await prisma.sourcingCampaign.update({
+    where: { id: req.params.id },
+    data: {
+      ...(name !== undefined ? { name } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(budget !== undefined ? { budget: Number(budget) } : {}),
+      ...(spent !== undefined ? { spent: Number(spent) } : {}),
+      ...(leadsGenerated !== undefined ? { leadsGenerated: Number(leadsGenerated) } : {}),
+      ...(qualifiedLeads !== undefined ? { qualifiedLeads: Number(qualifiedLeads) } : {}),
+      ...(channels !== undefined ? { channelsJson: JSON.stringify(channels) } : {})
+    }
+  });
+  res.json(formatCampaign(updated));
 });
 
-router.delete('/sourcing/campaigns/:id', (req, res) => {
-  const { id } = req.params;
-  sourcingCampaigns = sourcingCampaigns.filter(c => c.id !== id);
+router.delete('/sourcing/campaigns/:id', async (req, res) => {
+  await prisma.sourcingCampaign.deleteMany({ where: { id: req.params.id } });
   res.json({ success: true, message: 'Campaign deleted' });
 });
 
 // Offers CRUD
-router.put('/offers/:id', (req, res) => {
-  const { id } = req.params;
-  const index = offerLetters.findIndex(o => o.id === id);
-  if (index === -1) return res.status(404).json({ error: 'Offer not found' });
-  offerLetters[index] = { ...offerLetters[index], ...req.body };
-  res.json(offerLetters[index]);
+router.put('/offers/:id', async (req, res) => {
+  const existing = await prisma.offerLetter.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Offer not found' });
+  const { positionTitle, department, baseSalary, signOnBonus, equityShares, startDate, expirationDate, status, benefitsSummary } = req.body;
+  const updated = await prisma.offerLetter.update({
+    where: { id: req.params.id },
+    data: {
+      ...(positionTitle !== undefined ? { positionTitle } : {}),
+      ...(department !== undefined ? { department } : {}),
+      ...(baseSalary !== undefined ? { baseSalary: Number(baseSalary) } : {}),
+      ...(signOnBonus !== undefined ? { signOnBonus: Number(signOnBonus) } : {}),
+      ...(equityShares !== undefined ? { equityShares: Number(equityShares) } : {}),
+      ...(startDate !== undefined ? { startDate } : {}),
+      ...(expirationDate !== undefined ? { expirationDate } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(benefitsSummary !== undefined ? { benefitsSummary } : {})
+    }
+  });
+  res.json(updated);
 });
 
-router.delete('/offers/:id', (req, res) => {
-  const { id } = req.params;
-  offerLetters = offerLetters.filter(o => o.id !== id);
+router.delete('/offers/:id', async (req, res) => {
+  await prisma.offerLetter.deleteMany({ where: { id: req.params.id } });
   res.json({ success: true, message: 'Offer deleted' });
 });
 
 // Communication Templates CRUD
-router.post('/communications/templates', (req, res) => {
+router.post('/communications/templates', async (req, res) => {
+  const count = await prisma.communicationTemplate.count();
   const { title, type, subject, body } = req.body;
-  const newTpl = {
-    id: `TPL-${String(communicationTemplates.length + 1)}`,
-    title: title || 'New Custom Template',
-    type: type || 'Interview Invitation',
-    subject: subject || '',
-    body: body || ''
-  };
-  communicationTemplates.push(newTpl);
-  res.status(201).json(newTpl);
+  const created = await prisma.communicationTemplate.create({
+    data: {
+      id: `TPL-${count + 1}-${Date.now().toString().slice(-3)}`,
+      title: title || 'New Custom Template',
+      type: type || 'Interview Invitation',
+      subject: subject || '',
+      body: body || ''
+    }
+  });
+  res.status(201).json(created);
 });
 
-router.put('/communications/templates/:id', (req, res) => {
-  const { id } = req.params;
-  const index = communicationTemplates.findIndex(t => t.id === id);
-  if (index === -1) return res.status(404).json({ error: 'Template not found' });
-  communicationTemplates[index] = { ...communicationTemplates[index], ...req.body };
-  res.json(communicationTemplates[index]);
+router.put('/communications/templates/:id', async (req, res) => {
+  const existing = await prisma.communicationTemplate.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Template not found' });
+  const { title, type, subject, body } = req.body;
+  const updated = await prisma.communicationTemplate.update({
+    where: { id: req.params.id },
+    data: {
+      ...(title !== undefined ? { title } : {}),
+      ...(type !== undefined ? { type } : {}),
+      ...(subject !== undefined ? { subject } : {}),
+      ...(body !== undefined ? { body } : {})
+    }
+  });
+  res.json(updated);
 });
 
-router.delete('/communications/templates/:id', (req, res) => {
-  const { id } = req.params;
-  communicationTemplates = communicationTemplates.filter(t => t.id !== id);
+router.delete('/communications/templates/:id', async (req, res) => {
+  await prisma.communicationTemplate.deleteMany({ where: { id: req.params.id } });
   res.json({ success: true, message: 'Template deleted' });
 });
 
-router.delete('/communications/:id', (req, res) => {
-  const { id } = req.params;
-  communications = communications.filter(c => c.id !== id);
+router.delete('/communications/:id', async (req, res) => {
+  await prisma.candidateCommunication.deleteMany({ where: { id: req.params.id } });
   res.json({ success: true, message: 'Communication deleted' });
 });
 
 // Background Screening CRUD
-router.put('/screening/:id', (req, res) => {
-  const { id } = req.params;
-  const index = backgroundScreenings.findIndex(s => s.id === id);
-  if (index === -1) return res.status(404).json({ error: 'Screening not found' });
-  backgroundScreenings[index] = { ...backgroundScreenings[index], ...req.body };
-  res.json(backgroundScreenings[index]);
+router.put('/screening/:id', async (req, res) => {
+  const existing = await prisma.backgroundScreening.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Screening not found' });
+  const { status, notes, packageType, provider, checks } = req.body;
+  const updated = await prisma.backgroundScreening.update({
+    where: { id: req.params.id },
+    data: {
+      ...(status !== undefined ? { status } : {}),
+      ...(notes !== undefined ? { notes } : {}),
+      ...(packageType !== undefined ? { packageType } : {}),
+      ...(provider !== undefined ? { provider } : {}),
+      ...(checks !== undefined ? { checksJson: JSON.stringify(checks) } : {})
+    }
+  });
+  res.json(formatScreening(updated));
 });
 
-router.delete('/screening/:id', (req, res) => {
-  const { id } = req.params;
-  backgroundScreenings = backgroundScreenings.filter(s => s.id !== id);
+router.delete('/screening/:id', async (req, res) => {
+  await prisma.backgroundScreening.deleteMany({ where: { id: req.params.id } });
   res.json({ success: true, message: 'Screening record deleted' });
 });
 

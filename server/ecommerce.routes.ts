@@ -8,14 +8,25 @@ const prisma = new PrismaClient();
 
 router.get('/products', async (req, res) => {
   try {
-    let products = await prisma.webProduct.findMany({ orderBy: { createdAt: 'desc' } });
+    let products = await prisma.webProduct.findMany({
+      include: { product: true },
+      orderBy: { createdAt: 'desc' }
+    });
     if (products.length === 0) {
-      const seedProducts = [
-        { name: 'Ultra HD Smart TV', price: 899.99, compareAtPrice: 999.99, stock: 15, category: 'Electronics', sku: 'TV-001', status: 'Active' },
-        { name: 'Coffee Maker Pro', price: 149.00, stock: 50, category: 'Home Appliances', sku: 'CM-002', status: 'Active' }
-      ];
-      await prisma.webProduct.createMany({ data: seedProducts });
-      products = await prisma.webProduct.findMany({ orderBy: { createdAt: 'desc' } });
+      const baseProducts = await prisma.product.findMany({ take: 2 });
+      const p1 = baseProducts[0] || await prisma.product.create({
+        data: { name: 'Ultra HD Smart TV', price: 899.99, stock: 15, category: 'Electronics', sku: 'TV-001', barcode: 'BC-TV-001' }
+      });
+      const p2 = baseProducts[1] || await prisma.product.create({
+        data: { name: 'Coffee Maker Pro', price: 149.00, stock: 50, category: 'Home Appliances', sku: 'CM-002', barcode: 'BC-CM-002' }
+      });
+      await prisma.webProduct.createMany({
+        data: [
+          { productId: p1.id, title: p1.name, description: '4K Smart LED TV', imageUrl: '', seoTags: 'tv,electronics', onlinePrice: p1.price, isPublished: true },
+          { productId: p2.id, title: p2.name, description: 'Automatic espresso brewer', imageUrl: '', seoTags: 'coffee,home', onlinePrice: p2.price, isPublished: true }
+        ]
+      });
+      products = await prisma.webProduct.findMany({ include: { product: true }, orderBy: { createdAt: 'desc' } });
     }
     res.json({ success: true, products });
   } catch (err: any) {
@@ -83,7 +94,7 @@ router.post('/checkout', async (req, res) => {
   try {
     const orderNumber = 'WEB-' + Math.floor(Math.random() * 1000000);
     
-    // Create WebOrder and Deduct PosProduct Stock using a transaction
+    // Create WebOrder and Deduct unified Product Stock using a transaction
     await prisma.$transaction(async (tx) => {
       // 1. Log WebOrder
       await tx.webOrder.create({
@@ -100,13 +111,14 @@ router.post('/checkout', async (req, res) => {
       
       // 2. Sync Omnichannel Inventory
       for (const item of items) {
-        // If there's a matching POS product, deduct inventory
-        const posProduct = await tx.posProduct.findUnique({ where: { sku: item.sku } });
-        if (posProduct) {
-          await tx.posProduct.update({
-            where: { id: posProduct.id },
-            data: { stock: { decrement: item.quantity } }
-          });
+        if (item.sku) {
+          const prod = await tx.product.findUnique({ where: { sku: item.sku } });
+          if (prod) {
+            await tx.product.update({
+              where: { id: prod.id },
+              data: { stock: { decrement: item.quantity || 1 } }
+            });
+          }
         }
       }
     });

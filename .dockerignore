@@ -1,0 +1,7 @@
+**/node_modules
+**/dist
+**/dev-dist
+client/android
+client/ios
+server/uploads
+.git

@@ -1,11 +1,13 @@
 import express from 'express';
 import { PrismaClient } from '@prisma/client';
+import { expenseClaims } from './erp.routes';
+import { registerPersistedStore } from './state-store';
 
 const router = express.Router();
 const prisma = new PrismaClient();
 
 // =======================
-// EMPLOYEE DATABASE (HEM)
+// UNIFIED EMPLOYEE DATABASE (HEM + HR MASTER)
 // =======================
 
 router.get('/employees', async (req, res) => {
@@ -21,8 +23,14 @@ router.get('/employees', async (req, res) => {
 
 router.post('/employees', async (req, res) => {
   try {
-    const { name, email, department, role = 'Employee', baseSalary = 60000, emergencyContact, skills } = req.body;
-    const username = email ? email.split('@')[0] : `user_${Date.now()}`;
+    const {
+      name, email, department, role = 'Employee', baseSalary = 60000,
+      emergencyContact, skills, empCode, phone, designation, joiningDate,
+      dob, gender, bloodGroup, panNumber, aadhaarNumber, uanNumber,
+      pfNumber, esiNumber, bankName, accountNumber, ifscCode,
+      emergencyContactName, emergencyContactPhone, address, ctc, status
+    } = req.body;
+    const username = email ? email.split('@')[0] + '_' + Math.floor(Math.random() * 1000) : `user_${Date.now()}`;
     const newUser = await prisma.user.create({
       data: {
         name,
@@ -34,9 +42,29 @@ router.post('/employees', async (req, res) => {
         status: 'APPROVED',
         employeeDetail: {
           create: {
-            baseSalary: Number(baseSalary) || 60000,
-            emergencyContact: emergencyContact || '',
-            skills: skills || ''
+            empCode: empCode || `ATH-${Math.floor(1000 + Math.random() * 9000)}`,
+            phone: phone || '',
+            designation: designation || role || 'Staff Associate',
+            joiningDate: joiningDate ? new Date(joiningDate) : new Date(),
+            dob: dob || '',
+            gender: gender || 'Not Specified',
+            bloodGroup: bloodGroup || '',
+            panNumber: panNumber || '',
+            aadhaarNumber: aadhaarNumber || '',
+            uanNumber: uanNumber || '',
+            pfNumber: pfNumber || '',
+            esiNumber: esiNumber || '',
+            bankName: bankName || '',
+            accountNumber: accountNumber || '',
+            ifscCode: ifscCode || '',
+            address: address || '',
+            ctc: Number(ctc) || (Number(baseSalary) * 12) || 720000,
+            baseSalary: Number(baseSalary) || (Number(ctc) ? Math.round(Number(ctc) / 12) : 60000),
+            emergencyContact: emergencyContact || (emergencyContactName ? `${emergencyContactName} (${emergencyContactPhone || ''})` : ''),
+            emergencyContactName: emergencyContactName || '',
+            emergencyContactPhone: emergencyContactPhone || '',
+            skills: skills || '',
+            empStatus: status || 'Active'
           }
         },
         leaveBalances: {
@@ -59,19 +87,62 @@ router.post('/employees', async (req, res) => {
 router.put('/employees/:id', async (req, res) => {
   try {
     const userId = req.params.id;
-    const { name, email, department, role, status } = req.body;
+    const {
+      name, email, department, role, status,
+      empCode, phone, designation, joiningDate, dob, gender, bloodGroup,
+      panNumber, aadhaarNumber, uanNumber, pfNumber, esiNumber,
+      bankName, accountNumber, ifscCode, emergencyContact, emergencyContactName,
+      emergencyContactPhone, address, ctc, baseSalary, skills, certifications, employmentHistory
+    } = req.body;
     const updatedUser = await prisma.user.update({
       where: { id: userId },
       data: {
         ...(name ? { name } : {}),
         ...(email ? { email } : {}),
         ...(department ? { department } : {}),
-        ...(role ? { role } : {}),
-        ...(status ? { status } : {})
+        ...(role ? { role } : {})
       },
       include: { employeeDetail: true, leaveBalances: true }
     });
-    res.json(updatedUser);
+    const detailPatch: any = {};
+    if (empCode !== undefined) detailPatch.empCode = empCode;
+    if (phone !== undefined) detailPatch.phone = phone;
+    if (designation !== undefined) detailPatch.designation = designation;
+    if (joiningDate) detailPatch.joiningDate = new Date(joiningDate);
+    if (dob !== undefined) detailPatch.dob = dob;
+    if (gender !== undefined) detailPatch.gender = gender;
+    if (bloodGroup !== undefined) detailPatch.bloodGroup = bloodGroup;
+    if (panNumber !== undefined) detailPatch.panNumber = panNumber;
+    if (aadhaarNumber !== undefined) detailPatch.aadhaarNumber = aadhaarNumber;
+    if (uanNumber !== undefined) detailPatch.uanNumber = uanNumber;
+    if (pfNumber !== undefined) detailPatch.pfNumber = pfNumber;
+    if (esiNumber !== undefined) detailPatch.esiNumber = esiNumber;
+    if (bankName !== undefined) detailPatch.bankName = bankName;
+    if (accountNumber !== undefined) detailPatch.accountNumber = accountNumber;
+    if (ifscCode !== undefined) detailPatch.ifscCode = ifscCode;
+    if (emergencyContact !== undefined) detailPatch.emergencyContact = emergencyContact;
+    if (emergencyContactName !== undefined) detailPatch.emergencyContactName = emergencyContactName;
+    if (emergencyContactPhone !== undefined) detailPatch.emergencyContactPhone = emergencyContactPhone;
+    if (address !== undefined) detailPatch.address = address;
+    if (ctc !== undefined) detailPatch.ctc = Number(ctc);
+    if (baseSalary !== undefined) detailPatch.baseSalary = Number(baseSalary);
+    if (skills !== undefined) detailPatch.skills = skills;
+    if (certifications !== undefined) detailPatch.certifications = certifications;
+    if (employmentHistory !== undefined) detailPatch.employmentHistory = employmentHistory;
+    if (status !== undefined) detailPatch.empStatus = status;
+
+    if (Object.keys(detailPatch).length > 0) {
+      await prisma.employeeDetail.upsert({
+        where: { userId },
+        update: detailPatch,
+        create: { userId, ...detailPatch }
+      });
+    }
+    const refreshed = await prisma.user.findUnique({
+      where: { id: userId },
+      include: { employeeDetail: true, leaveBalances: true }
+    });
+    res.json(refreshed || updatedUser);
   } catch (err) {
     console.error('Update employee error:', err);
     res.status(500).json({ error: 'Failed to update employee' });
@@ -81,13 +152,14 @@ router.put('/employees/:id', async (req, res) => {
 router.delete('/employees/:id', async (req, res) => {
   try {
     const userId = req.params.id;
-    // Delete child relations
     await prisma.employeeDetail.deleteMany({ where: { userId } });
     await prisma.leaveBalance.deleteMany({ where: { userId } });
     await prisma.attendanceLog.deleteMany({ where: { userId } });
     await prisma.hemShift.deleteMany({ where: { userId } });
     await prisma.payrollRecord.deleteMany({ where: { userId } });
     await prisma.leaveRequest.deleteMany({ where: { userId } });
+    await prisma.channelUser.deleteMany({ where: { userId } });
+    await prisma.message.deleteMany({ where: { userId } });
     await prisma.user.delete({ where: { id: userId } });
     res.json({ message: 'Employee profile deleted successfully', deletedId: userId });
   } catch (err) {
@@ -833,7 +905,24 @@ router.post('/payroll/loans/simulate', (req, res) => {
 // ----------------------------------------------------
 
 router.get('/payroll/reimbursements', (req, res) => {
-  res.json(payrollReimbursements);
+  const syncedFromErp = expenseClaims.map((c: any) => ({
+    id: c.id,
+    employeeId: c.employeeId || 'EMP-101',
+    employeeName: c.employeeName || 'Employee',
+    department: c.department || 'Engineering',
+    category: c.headName || c.category || 'Expense Claim',
+    expenseDate: c.claimDate || c.expenseDate || new Date().toISOString().split('T')[0],
+    billNumber: c.claimNumber || c.id,
+    billAmount: Number(c.totalAmount || c.amount || 0),
+    approvedAmount: Number(c.approvedAmount || c.totalAmount || c.amount || 0),
+    taxExempt: true,
+    receiptUrl: c.receiptUrl || '',
+    status: c.status || 'Pending',
+    payrollMonth: 'Current Cycle',
+    remarks: c.description || 'Synced from ERP Expense Claims',
+    createdAt: c.createdAt
+  }));
+  res.json([...payrollReimbursements, ...syncedFromErp]);
 });
 
 router.post('/payroll/reimbursements', (req, res) => {
@@ -1586,7 +1675,7 @@ export interface PayrollSyncRecord {
 // In-Memory state for performance
 let performanceGoals: PerformanceGoal[] = [];
 let cpmCheckins: CPMCheckin[] = [];
-let cpmKudos: CPMKudos[] = [];
+export let cpmKudos: CPMKudos[] = [];
 let cpmFeedbacks: CPMFeedback[] = [];
 let appraisalReviews: AppraisalReview[] = [];
 let feedback360Surveys: Feedback360Survey[] = [];
@@ -5203,6 +5292,45 @@ router.post('/exit/reset', (req, res) => {
   exitInterviews = [];
   res.json({ message: 'All exit records, clearance items, and exit interviews reset to 0 entries.' });
 });
+
+// Register all HEM stores with SQLite Prisma persistence
+registerPersistedStore('hem', 'salaryComponentsMaster', () => salaryComponentsMaster, v => { salaryComponentsMaster = v; });
+registerPersistedStore('hem', 'salaryStructures', () => salaryStructures, v => { salaryStructures = v; });
+registerPersistedStore('hem', 'payrollLoans', () => payrollLoans, v => { payrollLoans = v; });
+registerPersistedStore('hem', 'payrollReimbursements', () => payrollReimbursements, v => { payrollReimbursements = v; });
+registerPersistedStore('hem', 'fbpCatalog', () => fbpCatalog, v => { fbpCatalog = v; });
+registerPersistedStore('hem', 'fbpDeclarations', () => fbpDeclarations, v => { fbpDeclarations = v; });
+registerPersistedStore('hem', 'detailedPayslips', () => detailedPayslips, v => { detailedPayslips = v; });
+registerPersistedStore('hem', 'disbursementBatches', () => disbursementBatches, v => { disbursementBatches = v; });
+registerPersistedStore('hem', 'accountsJVs', () => accountsJVs, v => { accountsJVs = v; });
+registerPersistedStore('hem', 'performanceGoals', () => performanceGoals, v => { performanceGoals = v; });
+registerPersistedStore('hem', 'cpmCheckins', () => cpmCheckins, v => { cpmCheckins = v; });
+registerPersistedStore('hem', 'cpmKudos', () => cpmKudos, v => { cpmKudos = v; });
+registerPersistedStore('hem', 'cpmFeedbacks', () => cpmFeedbacks, v => { cpmFeedbacks = v; });
+registerPersistedStore('hem', 'appraisalReviews', () => appraisalReviews, v => { appraisalReviews = v; });
+registerPersistedStore('hem', 'feedback360Surveys', () => feedback360Surveys, v => { feedback360Surveys = v; });
+registerPersistedStore('hem', 'idpPlans', () => idpPlans, v => { idpPlans = v; });
+registerPersistedStore('hem', 'payrollSyncHistory', () => payrollSyncHistory, v => { payrollSyncHistory = v; });
+registerPersistedStore('hem', 'onboardingRecords', () => onboardingRecords, v => { onboardingRecords = v; });
+registerPersistedStore('hem', 'alertsAndReminders', () => alertsAndReminders, v => { alertsAndReminders = v; });
+registerPersistedStore('hem', 'policies', () => policies, v => { policies = v; });
+registerPersistedStore('hem', 'customLeaveTypes', () => customLeaveTypes, v => { customLeaveTypes = v; });
+registerPersistedStore('hem', 'leaveRequests', () => leaveRequests, v => { leaveRequests = v; });
+registerPersistedStore('hem', 'employeeLeaveLedgers', () => employeeLeaveLedgers, v => { employeeLeaveLedgers = v; });
+registerPersistedStore('hem', 'swipeTerminals', () => swipeTerminals, v => { swipeTerminals = v; });
+registerPersistedStore('hem', 'rawSwipeLogs', () => rawSwipeLogs, v => { rawSwipeLogs = v; });
+registerPersistedStore('hem', 'regularizationRequests', () => regularizationRequests, v => { regularizationRequests = v; });
+registerPersistedStore('hem', 'shiftDefinitions', () => shiftDefinitions, v => { shiftDefinitions = v; });
+registerPersistedStore('hem', 'shiftRosterAssignments', () => shiftRosterAssignments, v => { shiftRosterAssignments = v; });
+registerPersistedStore('hem', 'shiftSwapRequests', () => shiftSwapRequests, v => { shiftSwapRequests = v; });
+registerPersistedStore('hem', 'overtimePolicy', () => overtimePolicy, v => { overtimePolicy = v; });
+registerPersistedStore('hem', 'overtimeClaims', () => overtimeClaims, v => { overtimeClaims = v; });
+registerPersistedStore('hem', 'enrolledFaceProfiles', () => enrolledFaceProfiles, v => { enrolledFaceProfiles = v; });
+registerPersistedStore('hem', 'facialPunchLogs', () => facialPunchLogs, v => { facialPunchLogs = v; });
+registerPersistedStore('hem', 'attendanceConfigurableRules', () => attendanceConfigurableRules, v => { attendanceConfigurableRules = v; });
+registerPersistedStore('hem', 'exitRecords', () => exitRecords, v => { exitRecords = v; });
+registerPersistedStore('hem', 'clearanceItems', () => clearanceItems, v => { clearanceItems = v; });
+registerPersistedStore('hem', 'exitInterviews', () => exitInterviews, v => { exitInterviews = v; });
 
 export default router;
 

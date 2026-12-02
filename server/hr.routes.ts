@@ -1,355 +1,21 @@
 import express from 'express';
+import { PrismaClient } from '@prisma/client';
+import { cpmKudos } from './hem.routes';
+import { persistNamespace } from './state-store';
 
 const router = express.Router();
+const prisma = new PrismaClient();
 
-// ==========================================
-// IN-MEMORY DATA STORES (INITIALIZED TO ZERO)
-// ==========================================
+function parseJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
 
-let employees: any[] = [];
-let documents: any[] = [];
-let communications: any[] = [];
-let surveys: any[] = [];
-let kudos: any[] = [];
-let statutoryReports: any[] = [];
-let letterHistory: any[] = [];
-let formSubmissions: any[] = [];
-
-// ==========================================
-// 1. EMPLOYEE INFORMATION MANAGEMENT
-// ==========================================
-
-router.get('/employees', (req, res) => {
-  res.json(employees);
-});
-
-router.post('/employees', (req, res) => {
-  const {
-    name,
-    empCode,
-    email,
-    phone,
-    designation,
-    department,
-    joiningDate,
-    dob,
-    gender,
-    bloodGroup,
-    panNumber,
-    aadhaarNumber,
-    uanNumber,
-    pfNumber,
-    esiNumber,
-    bankName,
-    accountNumber,
-    ifscCode,
-    emergencyContactName,
-    emergencyContactPhone,
-    address,
-    ctc,
-    status
-  } = req.body;
-
-  const newEmp = {
-    id: `EMP-${Date.now().toString().slice(-5)}`,
-    empCode: empCode || `ATH-${Math.floor(1000 + Math.random() * 9000)}`,
-    name: name || 'New Employee',
-    email: email || '',
-    phone: phone || '',
-    designation: designation || 'Staff Associate',
-    department: department || 'Engineering',
-    joiningDate: joiningDate || new Date().toISOString().split('T')[0],
-    dob: dob || '1995-01-01',
-    gender: gender || 'Not Specified',
-    bloodGroup: bloodGroup || 'O+',
-    panNumber: panNumber || '',
-    aadhaarNumber: aadhaarNumber || '',
-    uanNumber: uanNumber || '',
-    pfNumber: pfNumber || '',
-    esiNumber: esiNumber || '',
-    bankDetails: {
-      bankName: bankName || 'HDFC Bank',
-      accountNumber: accountNumber || '',
-      ifscCode: ifscCode || ''
-    },
-    emergencyContact: {
-      name: emergencyContactName || '',
-      phone: emergencyContactPhone || ''
-    },
-    address: address || '',
-    ctc: Number(ctc) || 0,
-    status: status || 'Active', // Active, On Leave, Resigned, Terminated
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString()
-  };
-
-  employees.unshift(newEmp);
-  res.status(201).json(newEmp);
-});
-
-router.put('/employees/:id', (req, res) => {
-  const emp = employees.find(e => e.id === req.params.id);
-  if (!emp) return res.status(404).json({ error: 'Employee not found' });
-
-  Object.assign(emp, req.body, { updatedAt: new Date().toISOString() });
-  res.json(emp);
-});
-
-router.delete('/employees/:id', (req, res) => {
-  employees = employees.filter(e => e.id !== req.params.id);
-  res.json({ message: 'Employee profile deleted' });
-});
-
-// ==========================================
-// 2. DOCUMENT MANAGEMENT & VAULT
-// ==========================================
-
-router.get('/documents', (req, res) => {
-  res.json(documents);
-});
-
-router.post('/documents', (req, res) => {
-  const {
-    employeeId,
-    employeeName,
-    category,
-    title,
-    documentNumber,
-    expiryDate,
-    fileUrl,
-    notes
-  } = req.body;
-
-  const newDoc = {
-    id: `DOC-${Date.now().toString().slice(-5)}`,
-    employeeId: employeeId || 'General',
-    employeeName: employeeName || 'Company-Wide',
-    category: category || 'Identification & KYC', // Identification & KYC, Educational Credentials, Employment Contract, Visa & Work Permit, Medical & Insurance, Appraisal & Increment
-    title: title || 'Document File',
-    documentNumber: documentNumber || '',
-    uploadDate: new Date().toISOString().split('T')[0],
-    expiryDate: expiryDate || '',
-    fileUrl: fileUrl || 'https://storage.athenahr.io/docs/employee-record.pdf',
-    verified: false,
-    verifiedBy: null,
-    verifiedAt: null,
-    notes: notes || '',
-    createdAt: new Date().toISOString()
-  };
-
-  documents.unshift(newDoc);
-  res.status(201).json(newDoc);
-});
-
-router.put('/documents/:id/verify', (req, res) => {
-  const doc = documents.find(d => d.id === req.params.id);
-  if (!doc) return res.status(404).json({ error: 'Document not found' });
-
-  const { verified, verifiedBy, notes } = req.body;
-  doc.verified = verified !== undefined ? verified : true;
-  doc.verifiedBy = verifiedBy || 'HR Admin';
-  doc.verifiedAt = new Date().toISOString();
-  if (notes) doc.notes = notes;
-
-  res.json(doc);
-});
-
-router.put('/documents/:id', (req, res) => {
-  const doc = documents.find(d => d.id === req.params.id);
-  if (!doc) return res.status(404).json({ error: 'Document not found' });
-  Object.assign(doc, req.body);
-  res.json(doc);
-});
-
-router.delete('/documents/:id', (req, res) => {
-  documents = documents.filter(d => d.id !== req.params.id);
-  res.json({ message: 'Document removed from vault' });
-});
-
-// ==========================================
-// 3. EMPLOYEE COMMUNICATION & BULLETINS
-// ==========================================
-
-router.get('/communications', (req, res) => {
-  res.json(communications);
-});
-
-router.post('/communications', (req, res) => {
-  const {
-    title,
-    category,
-    targetAudience,
-    channels,
-    content,
-    priority,
-    authorName,
-    attachments
-  } = req.body;
-
-  const newComm = {
-    id: `COM-${Date.now().toString().slice(-5)}`,
-    title: title || 'Company Announcement',
-    category: category || 'Corporate Announcement', // Corporate Announcement, Policy Circular, Executive Townhall, Urgent Notice, Health & Safety
-    targetAudience: targetAudience || 'All Employees',
-    channels: channels || ['In-App Bulletin', 'Email Broadcast'],
-    content: content || '',
-    priority: priority || 'Normal', // Urgent, High, Normal
-    authorName: authorName || 'HR Leadership',
-    publishDate: new Date().toISOString().split('T')[0],
-    attachments: attachments || [],
-    readCount: 0,
-    acknowledgmentRequired: false,
-    createdAt: new Date().toISOString()
-  };
-
-  communications.unshift(newComm);
-  res.status(201).json(newComm);
-});
-
-router.put('/communications/:id', (req, res) => {
-  const comm = communications.find(c => c.id === req.params.id);
-  if (!comm) return res.status(404).json({ error: 'Communication not found' });
-  Object.assign(comm, req.body);
-  res.json(comm);
-});
-
-router.delete('/communications/:id', (req, res) => {
-  communications = communications.filter(c => c.id !== req.params.id);
-  res.json({ message: 'Communication bulletin archived' });
-});
-
-// ==========================================
-// 4. EMPLOYEE ENGAGEMENT & RECOGNITION
-// ==========================================
-
-router.get('/engagement/surveys', (req, res) => {
-  res.json(surveys);
-});
-
-router.post('/engagement/surveys', (req, res) => {
-  const { title, description, category, questions, deadline } = req.body;
-
-  const newSurvey = {
-    id: `SUR-${Date.now().toString().slice(-5)}`,
-    title: title || 'Quarterly Pulse Survey',
-    description: description || 'Your feedback shapes our workplace culture and benefits.',
-    category: category || 'eNPS & Culture', // eNPS & Culture, Management Feedback, Benefits & Perks, Remote Work
-    questions: questions || [
-      { id: 'Q1', text: 'How likely are you to recommend Athena HR as a great place to work?', type: 'Rating_1_10' },
-      { id: 'Q2', text: 'Do you feel valued and recognized for your contributions?', type: 'Yes_No' },
-      { id: 'Q3', text: 'What is one area leadership could improve?', type: 'Text' }
-    ],
-    deadline: deadline || new Date(Date.now() + 14 * 86400000).toISOString().split('T')[0],
-    responsesCount: 0,
-    averageScore: 0,
-    status: 'Active',
-    createdAt: new Date().toISOString()
-  };
-
-  surveys.unshift(newSurvey);
-  res.status(201).json(newSurvey);
-});
-
-router.put('/engagement/surveys/:id', (req, res) => {
-  const survey = surveys.find(s => s.id === req.params.id);
-  if (!survey) return res.status(404).json({ error: 'Survey not found' });
-  Object.assign(survey, req.body);
-  res.json(survey);
-});
-
-router.delete('/engagement/surveys/:id', (req, res) => {
-  surveys = surveys.filter(s => s.id !== req.params.id);
-  res.json({ message: 'Survey deleted successfully' });
-});
-
-router.post('/engagement/surveys/:id/respond', (req, res) => {
-  const survey = surveys.find(s => s.id === req.params.id);
-  if (!survey) return res.status(404).json({ error: 'Survey not found' });
-
-  survey.responsesCount = (survey.responsesCount || 0) + 1;
-  survey.averageScore = 8.5; // Calculated demo score
-  res.json({ message: 'Survey response submitted anonymously', survey });
-});
-
-router.get('/engagement/kudos', (req, res) => {
-  res.json(kudos);
-});
-
-router.post('/engagement/kudos', (req, res) => {
-  const { senderName, recipientName, category, message, points } = req.body;
-
-  const newKudos = {
-    id: `KUD-${Date.now().toString().slice(-5)}`,
-    senderName: senderName || 'Colleague',
-    recipientName: recipientName || 'Team Member',
-    category: category || 'Team Player', // Team Player, Innovation Star, Customer Hero, Leadership Impact
-    message: message || 'Thank you for going above and beyond on our latest project!',
-    points: Number(points) || 100,
-    timestamp: new Date().toISOString()
-  };
-
-  kudos.unshift(newKudos);
-  res.status(201).json(newKudos);
-});
-
-// ==========================================
-router.put('/engagement/kudos/:id', (req, res) => {
-  const k = kudos.find(item => item.id === req.params.id);
-  if (!k) return res.status(404).json({ error: 'Kudos not found' });
-  Object.assign(k, req.body);
-  res.json(k);
-});
-
-router.delete('/engagement/kudos/:id', (req, res) => {
-  kudos = kudos.filter(item => item.id !== req.params.id);
-  res.json({ message: 'Kudos removed successfully' });
-});
-
-// 5. EXTENSIVE LABOUR & LAW REPORTS
-// ==========================================
-
-router.get('/labour-law-reports', (req, res) => {
-  res.json(statutoryReports);
-});
-
-router.post('/labour-law-reports/generate', (req, res) => {
-  const { actType, period, state, comments } = req.body;
-
-  const newReport = {
-    id: `REP-LL-${Date.now().toString().slice(-5)}`,
-    actType: actType || 'Employees Provident Fund (EPFO / ECR)', // EPFO / ECR, ESIC Form 6, Gratuity Act 1972, Minimum Wages Act 1948, Payment of Bonus Act, Maternity Benefit Act 1961, POSH Annual Report
-    period: period || 'September 2026',
-    state: state || 'All States / Pan-India',
-    complianceStatus: 'Compliant & Audit Ready',
-    generatedDate: new Date().toISOString().split('T')[0],
-    filingDeadline: new Date(Date.now() + 15 * 86400000).toISOString().split('T')[0],
-    recordsAudited: employees.length || 0,
-    fileDownloadUrl: `https://storage.athenahr.io/compliance/statutory_${Date.now()}.pdf`,
-    comments: comments || 'Auto-generated statutory return based on current payroll and attendance logs.',
-    createdAt: new Date().toISOString()
-  };
-
-  statutoryReports.unshift(newReport);
-  res.status(201).json(newReport);
-});
-
-router.put('/labour-law-reports/:id', (req, res) => {
-  const report = statutoryReports.find(r => r.id === req.params.id);
-  if (!report) return res.status(404).json({ error: 'Report not found' });
-  Object.assign(report, req.body);
-  res.json(report);
-});
-
-router.delete('/labour-law-reports/:id', (req, res) => {
-  statutoryReports = statutoryReports.filter(r => r.id !== req.params.id);
-  res.json({ message: 'Statutory report deleted successfully' });
-});
-
-// ==========================================
-// 6. LETTER & MAIL MERGE
-// ==========================================
-
-let letterTemplates = [
+const DEFAULT_LETTER_TEMPLATES = [
   {
     id: 'TPL-LET-1',
     name: 'Employment Offer & Appointment Letter',
@@ -411,42 +77,404 @@ Athena HR Management`
   }
 ];
 
-router.get('/letters/templates', (req, res) => {
-  res.json(letterTemplates);
+async function ensureLetterTemplatesSeeded() {
+  const count = await prisma.hrLetterTemplate.count();
+  if (count === 0) {
+    for (const tpl of DEFAULT_LETTER_TEMPLATES) {
+      await prisma.hrLetterTemplate.create({
+        data: {
+          id: tpl.id,
+          name: tpl.name,
+          type: tpl.type,
+          variablesJson: JSON.stringify(tpl.variables),
+          body: tpl.body
+        }
+      });
+    }
+  }
+}
+
+// ==========================================
+// 2. DOCUMENT MANAGEMENT & VAULT
+// ==========================================
+
+router.get('/documents', async (req, res) => {
+  const rows = await prisma.hrDocument.findMany({ orderBy: { createdAt: 'desc' } });
+  res.json(rows);
 });
 
-router.post('/letters/templates', (req, res) => {
-  const { name, type, body, variables } = req.body;
-  const newTpl = {
-    id: `TPL-LET-${Date.now().toString().slice(-5)}`,
-    name: name || 'Custom HR Letter Template',
-    type: type || 'General',
-    variables: variables || ['{{employee_name}}', '{{designation}}', '{{department}}'],
-    body: body || 'Dear {{employee_name}},\n\n'
+router.post('/documents', async (req, res) => {
+  const { employeeId, employeeName, category, title, documentNumber, expiryDate, fileUrl, notes } = req.body;
+  const created = await prisma.hrDocument.create({
+    data: {
+      id: `DOC-${Date.now().toString().slice(-5)}`,
+      employeeId: employeeId || 'General',
+      employeeName: employeeName || 'Company-Wide',
+      category: category || 'Identification & KYC',
+      title: title || 'Document File',
+      documentNumber: documentNumber || '',
+      uploadDate: new Date().toISOString().split('T')[0],
+      expiryDate: expiryDate || '',
+      fileUrl: fileUrl || 'https://storage.athenahr.io/docs/employee-record.pdf',
+      verified: false,
+      notes: notes || ''
+    }
+  });
+  res.status(201).json(created);
+});
+
+router.put('/documents/:id/verify', async (req, res) => {
+  const existing = await prisma.hrDocument.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Document not found' });
+  const { verified, verifiedBy, notes } = req.body;
+  const updated = await prisma.hrDocument.update({
+    where: { id: req.params.id },
+    data: {
+      verified: verified !== undefined ? Boolean(verified) : true,
+      verifiedBy: verifiedBy || 'HR Admin',
+      verifiedAt: new Date().toISOString(),
+      ...(notes ? { notes } : {})
+    }
+  });
+  res.json(updated);
+});
+
+router.put('/documents/:id', async (req, res) => {
+  const existing = await prisma.hrDocument.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Document not found' });
+  const { employeeId, employeeName, category, title, documentNumber, expiryDate, fileUrl, notes, verified } = req.body;
+  const updated = await prisma.hrDocument.update({
+    where: { id: req.params.id },
+    data: {
+      ...(employeeId !== undefined ? { employeeId } : {}),
+      ...(employeeName !== undefined ? { employeeName } : {}),
+      ...(category !== undefined ? { category } : {}),
+      ...(title !== undefined ? { title } : {}),
+      ...(documentNumber !== undefined ? { documentNumber } : {}),
+      ...(expiryDate !== undefined ? { expiryDate } : {}),
+      ...(fileUrl !== undefined ? { fileUrl } : {}),
+      ...(notes !== undefined ? { notes } : {}),
+      ...(verified !== undefined ? { verified: Boolean(verified) } : {})
+    }
+  });
+  res.json(updated);
+});
+
+router.delete('/documents/:id', async (req, res) => {
+  await prisma.hrDocument.deleteMany({ where: { id: req.params.id } });
+  res.json({ message: 'Document removed from vault' });
+});
+
+// ==========================================
+// 3. EMPLOYEE COMMUNICATION & BULLETINS
+// ==========================================
+
+function formatComm(c: any) {
+  return {
+    ...c,
+    channels: parseJson(c.channelsJson, []),
+    attachments: parseJson(c.attachmentsJson, [])
   };
-  letterTemplates.unshift(newTpl);
-  res.status(201).json(newTpl);
+}
+
+router.get('/communications', async (req, res) => {
+  const rows = await prisma.hrCommunication.findMany({ orderBy: { createdAt: 'desc' } });
+  res.json(rows.map(formatComm));
 });
 
-router.put('/letters/templates/:id', (req, res) => {
-  const tpl = letterTemplates.find(t => t.id === req.params.id);
-  if (!tpl) return res.status(404).json({ error: 'Template not found' });
-  Object.assign(tpl, req.body);
-  res.json(tpl);
+router.post('/communications', async (req, res) => {
+  const { title, category, targetAudience, channels, content, priority, authorName, attachments } = req.body;
+  const created = await prisma.hrCommunication.create({
+    data: {
+      id: `COM-${Date.now().toString().slice(-5)}`,
+      title: title || 'Company Announcement',
+      category: category || 'Corporate Announcement',
+      targetAudience: targetAudience || 'All Employees',
+      channelsJson: JSON.stringify(channels || ['In-App Bulletin', 'Email Broadcast']),
+      content: content || '',
+      priority: priority || 'Normal',
+      authorName: authorName || 'HR Leadership',
+      publishDate: new Date().toISOString().split('T')[0],
+      attachmentsJson: JSON.stringify(attachments || [])
+    }
+  });
+  res.status(201).json(formatComm(created));
 });
 
-router.delete('/letters/templates/:id', (req, res) => {
-  letterTemplates = letterTemplates.filter(t => t.id !== req.params.id);
+router.put('/communications/:id', async (req, res) => {
+  const existing = await prisma.hrCommunication.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Communication not found' });
+  const { title, category, targetAudience, channels, content, priority, authorName, attachments } = req.body;
+  const updated = await prisma.hrCommunication.update({
+    where: { id: req.params.id },
+    data: {
+      ...(title !== undefined ? { title } : {}),
+      ...(category !== undefined ? { category } : {}),
+      ...(targetAudience !== undefined ? { targetAudience } : {}),
+      ...(channels !== undefined ? { channelsJson: JSON.stringify(channels) } : {}),
+      ...(content !== undefined ? { content } : {}),
+      ...(priority !== undefined ? { priority } : {}),
+      ...(authorName !== undefined ? { authorName } : {}),
+      ...(attachments !== undefined ? { attachmentsJson: JSON.stringify(attachments) } : {})
+    }
+  });
+  res.json(formatComm(updated));
+});
+
+router.delete('/communications/:id', async (req, res) => {
+  await prisma.hrCommunication.deleteMany({ where: { id: req.params.id } });
+  res.json({ message: 'Communication bulletin archived' });
+});
+
+// ==========================================
+// 4. EMPLOYEE ENGAGEMENT & RECOGNITION
+// ==========================================
+
+function formatSurvey(s: any) {
+  return {
+    ...s,
+    questions: parseJson(s.questionsJson, [])
+  };
+}
+
+router.get('/engagement/surveys', async (req, res) => {
+  const rows = await prisma.hrSurvey.findMany({ orderBy: { createdAt: 'desc' } });
+  res.json(rows.map(formatSurvey));
+});
+
+router.post('/engagement/surveys', async (req, res) => {
+  const { title, description, category, questions, deadline } = req.body;
+  const defaultQuestions = [
+    { id: 'Q1', text: 'How likely are you to recommend Athena HR as a great place to work?', type: 'Rating_1_10' },
+    { id: 'Q2', text: 'Do you feel valued and recognized for your contributions?', type: 'Yes_No' },
+    { id: 'Q3', text: 'What is one area leadership could improve?', type: 'Text' }
+  ];
+  const created = await prisma.hrSurvey.create({
+    data: {
+      id: `SUR-${Date.now().toString().slice(-5)}`,
+      title: title || 'Quarterly Pulse Survey',
+      description: description || 'Your feedback shapes our workplace culture and benefits.',
+      category: category || 'eNPS & Culture',
+      questionsJson: JSON.stringify(questions || defaultQuestions),
+      deadline: deadline || new Date(Date.now() + 14 * 86400000).toISOString().split('T')[0],
+      status: 'Active'
+    }
+  });
+  res.status(201).json(formatSurvey(created));
+});
+
+router.put('/engagement/surveys/:id', async (req, res) => {
+  const existing = await prisma.hrSurvey.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Survey not found' });
+  const { title, description, category, questions, deadline, status } = req.body;
+  const updated = await prisma.hrSurvey.update({
+    where: { id: req.params.id },
+    data: {
+      ...(title !== undefined ? { title } : {}),
+      ...(description !== undefined ? { description } : {}),
+      ...(category !== undefined ? { category } : {}),
+      ...(questions !== undefined ? { questionsJson: JSON.stringify(questions) } : {}),
+      ...(deadline !== undefined ? { deadline } : {}),
+      ...(status !== undefined ? { status } : {})
+    }
+  });
+  res.json(formatSurvey(updated));
+});
+
+router.delete('/engagement/surveys/:id', async (req, res) => {
+  await prisma.hrSurvey.deleteMany({ where: { id: req.params.id } });
+  res.json({ message: 'Survey deleted successfully' });
+});
+
+router.post('/engagement/surveys/:id/respond', async (req, res) => {
+  const existing = await prisma.hrSurvey.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Survey not found' });
+  const updated = await prisma.hrSurvey.update({
+    where: { id: req.params.id },
+    data: {
+      responsesCount: existing.responsesCount + 1,
+      averageScore: 8.5
+    }
+  });
+  res.json({ message: 'Survey response submitted anonymously', survey: formatSurvey(updated) });
+});
+
+router.get('/engagement/kudos', (req, res) => {
+  res.json(cpmKudos.map(k => ({
+    id: k.id,
+    senderName: k.fromEmployeeName,
+    recipientName: k.toEmployeeName,
+    category: k.badge,
+    message: k.message,
+    points: 100,
+    likes: k.likes,
+    timestamp: k.createdAt
+  })));
+});
+
+router.post('/engagement/kudos', (req, res) => {
+  const { senderName, recipientName, category, message, points } = req.body;
+  const newKudos = {
+    id: `KUD-${Date.now().toString().slice(-5)}`,
+    fromEmployeeId: 'EMP-100',
+    fromEmployeeName: senderName || 'Colleague',
+    toEmployeeId: 'EMP-101',
+    toEmployeeName: recipientName || 'Team Member',
+    badge: category || 'Team Player',
+    message: message || 'Thank you for going above and beyond on our latest project!',
+    coreValue: category || 'Team Player',
+    likes: 1,
+    createdAt: new Date().toISOString()
+  };
+
+  cpmKudos.unshift(newKudos);
+  void persistNamespace('hem');
+  res.status(201).json({
+    id: newKudos.id,
+    senderName: newKudos.fromEmployeeName,
+    recipientName: newKudos.toEmployeeName,
+    category: newKudos.badge,
+    message: newKudos.message,
+    points: Number(points) || 100,
+    timestamp: newKudos.createdAt
+  });
+});
+
+router.put('/engagement/kudos/:id', (req, res) => {
+  const k = cpmKudos.find(item => item.id === req.params.id);
+  if (!k) return res.status(404).json({ error: 'Kudos not found' });
+  if (req.body.senderName) k.fromEmployeeName = req.body.senderName;
+  if (req.body.recipientName) k.toEmployeeName = req.body.recipientName;
+  if (req.body.category) k.badge = req.body.category;
+  if (req.body.message) k.message = req.body.message;
+  void persistNamespace('hem');
+  res.json(k);
+});
+
+router.delete('/engagement/kudos/:id', (req, res) => {
+  const idx = cpmKudos.findIndex(item => item.id === req.params.id);
+  if (idx !== -1) cpmKudos.splice(idx, 1);
+  void persistNamespace('hem');
+  res.json({ message: 'Kudos removed successfully' });
+});
+
+// ==========================================
+// 5. EXTENSIVE LABOUR & LAW REPORTS
+// ==========================================
+
+router.get('/labour-law-reports', async (req, res) => {
+  const rows = await prisma.statutoryReport.findMany({ orderBy: { createdAt: 'desc' } });
+  res.json(rows);
+});
+
+router.post('/labour-law-reports/generate', async (req, res) => {
+  const { actType, period, state, comments } = req.body;
+  const empCount = await prisma.user.count().catch(() => 0);
+
+  const created = await prisma.statutoryReport.create({
+    data: {
+      id: `REP-LL-${Date.now().toString().slice(-5)}`,
+      actType: actType || 'Employees Provident Fund (EPFO / ECR)',
+      period: period || 'September 2026',
+      state: state || 'All States / Pan-India',
+      complianceStatus: 'Compliant & Audit Ready',
+      generatedDate: new Date().toISOString().split('T')[0],
+      filingDeadline: new Date(Date.now() + 15 * 86400000).toISOString().split('T')[0],
+      recordsAudited: empCount,
+      fileDownloadUrl: `https://storage.athenahr.io/compliance/statutory_${Date.now()}.pdf`,
+      comments: comments || 'Auto-generated statutory return based on current payroll and attendance logs.'
+    }
+  });
+  res.status(201).json(created);
+});
+
+router.put('/labour-law-reports/:id', async (req, res) => {
+  const existing = await prisma.statutoryReport.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Report not found' });
+  const { actType, period, state, complianceStatus, comments } = req.body;
+  const updated = await prisma.statutoryReport.update({
+    where: { id: req.params.id },
+    data: {
+      ...(actType !== undefined ? { actType } : {}),
+      ...(period !== undefined ? { period } : {}),
+      ...(state !== undefined ? { state } : {}),
+      ...(complianceStatus !== undefined ? { complianceStatus } : {}),
+      ...(comments !== undefined ? { comments } : {})
+    }
+  });
+  res.json(updated);
+});
+
+router.delete('/labour-law-reports/:id', async (req, res) => {
+  await prisma.statutoryReport.deleteMany({ where: { id: req.params.id } });
+  res.json({ message: 'Statutory report deleted successfully' });
+});
+
+// ==========================================
+// 6. LETTER & MAIL MERGE
+// ==========================================
+
+function formatTpl(t: any) {
+  return {
+    id: t.id,
+    name: t.name,
+    type: t.type,
+    variables: parseJson(t.variablesJson, []),
+    body: t.body
+  };
+}
+
+router.get('/letters/templates', async (req, res) => {
+  await ensureLetterTemplatesSeeded();
+  const rows = await prisma.hrLetterTemplate.findMany({ orderBy: { createdAt: 'desc' } });
+  res.json(rows.map(formatTpl));
+});
+
+router.post('/letters/templates', async (req, res) => {
+  const { name, type, body, variables } = req.body;
+  const created = await prisma.hrLetterTemplate.create({
+    data: {
+      id: `TPL-LET-${Date.now().toString().slice(-5)}`,
+      name: name || 'Custom HR Letter Template',
+      type: type || 'General',
+      variablesJson: JSON.stringify(variables || ['{{employee_name}}', '{{designation}}', '{{department}}']),
+      body: body || 'Dear {{employee_name}},\n\n'
+    }
+  });
+  res.status(201).json(formatTpl(created));
+});
+
+router.put('/letters/templates/:id', async (req, res) => {
+  const existing = await prisma.hrLetterTemplate.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Template not found' });
+  const { name, type, body, variables } = req.body;
+  const updated = await prisma.hrLetterTemplate.update({
+    where: { id: req.params.id },
+    data: {
+      ...(name !== undefined ? { name } : {}),
+      ...(type !== undefined ? { type } : {}),
+      ...(body !== undefined ? { body } : {}),
+      ...(variables !== undefined ? { variablesJson: JSON.stringify(variables) } : {})
+    }
+  });
+  res.json(formatTpl(updated));
+});
+
+router.delete('/letters/templates/:id', async (req, res) => {
+  await prisma.hrLetterTemplate.deleteMany({ where: { id: req.params.id } });
   res.json({ message: 'Letter template deleted successfully' });
 });
 
-router.get('/letters/history', (req, res) => {
-  res.json(letterHistory);
+router.get('/letters/history', async (req, res) => {
+  const rows = await prisma.hrLetterHistory.findMany({ orderBy: { createdAt: 'desc' } });
+  res.json(rows);
 });
 
-router.post('/letters/generate', (req, res) => {
+router.post('/letters/generate', async (req, res) => {
+  await ensureLetterTemplatesSeeded();
   const { templateId, employeeId, employeeName, designation, department, customVariables } = req.body;
-  const template = letterTemplates.find(t => t.id === templateId) || letterTemplates[0];
+  const template = (templateId ? await prisma.hrLetterTemplate.findUnique({ where: { id: templateId } }) : null)
+    || await prisma.hrLetterTemplate.findFirst();
 
   let generatedContent = template ? template.body : '';
   const vars: any = {
@@ -464,32 +492,40 @@ router.post('/letters/generate', (req, res) => {
     generatedContent = generatedContent.replaceAll(key, vars[key]);
   });
 
-  const record = {
-    id: `LET-${Date.now().toString().slice(-5)}`,
-    templateId: template ? template.id : 'CUSTOM',
-    templateName: template ? template.name : 'Custom Letter',
-    employeeId: employeeId || 'EMP-TEMP',
-    employeeName: employeeName || 'Employee Name',
-    generatedDate: new Date().toISOString().split('T')[0],
-    content: generatedContent,
-    pdfUrl: `https://storage.athenahr.io/letters/${Date.now()}.pdf`,
-    status: 'Dispatched & Archived',
-    createdAt: new Date().toISOString()
-  };
+  const record = await prisma.hrLetterHistory.create({
+    data: {
+      id: `LET-${Date.now().toString().slice(-5)}`,
+      templateId: template ? template.id : 'CUSTOM',
+      templateName: template ? template.name : 'Custom Letter',
+      employeeId: employeeId || 'EMP-TEMP',
+      employeeName: employeeName || 'Employee Name',
+      generatedDate: new Date().toISOString().split('T')[0],
+      content: generatedContent,
+      pdfUrl: `https://storage.athenahr.io/letters/${Date.now()}.pdf`,
+      status: 'Dispatched & Archived'
+    }
+  });
 
-  letterHistory.unshift(record);
   res.status(201).json(record);
 });
 
-router.put('/letters/history/:id', (req, res) => {
-  const record = letterHistory.find(h => h.id === req.params.id);
-  if (!record) return res.status(404).json({ error: 'Letter record not found' });
-  Object.assign(record, req.body);
-  res.json(record);
+router.put('/letters/history/:id', async (req, res) => {
+  const existing = await prisma.hrLetterHistory.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Letter record not found' });
+  const { content, status, employeeName } = req.body;
+  const updated = await prisma.hrLetterHistory.update({
+    where: { id: req.params.id },
+    data: {
+      ...(content !== undefined ? { content } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(employeeName !== undefined ? { employeeName } : {})
+    }
+  });
+  res.json(updated);
 });
 
-router.delete('/letters/history/:id', (req, res) => {
-  letterHistory = letterHistory.filter(h => h.id !== req.params.id);
+router.delete('/letters/history/:id', async (req, res) => {
+  await prisma.hrLetterHistory.deleteMany({ where: { id: req.params.id } });
   res.json({ message: 'Letter record deleted successfully' });
 });
 
@@ -540,55 +576,72 @@ const standardCompanyForms = [
   }
 ];
 
+function formatSubmission(s: any) {
+  return {
+    ...s,
+    data: parseJson(s.dataJson, {})
+  };
+}
+
 router.get('/forms', (req, res) => {
   res.json(standardCompanyForms);
 });
 
-router.get('/forms/submissions', (req, res) => {
-  res.json(formSubmissions);
+router.get('/forms/submissions', async (req, res) => {
+  const rows = await prisma.hrFormSubmission.findMany({ orderBy: { createdAt: 'desc' } });
+  res.json(rows.map(formatSubmission));
 });
 
-router.post('/forms/submissions', (req, res) => {
+router.post('/forms/submissions', async (req, res) => {
   const { formId, formName, employeeName, department, submissionData } = req.body;
-
-  const newSub = {
-    id: `SUB-${Date.now().toString().slice(-5)}`,
-    formId: formId || 'FRM-01',
-    formName: formName || 'Standard Form',
-    employeeName: employeeName || 'Employee',
-    department: department || 'General',
-    submissionDate: new Date().toISOString().split('T')[0],
-    data: submissionData || {},
-    status: 'Pending Review', // Pending Review, Approved, Rejected
-    reviewedBy: null,
-    reviewedAt: null,
-    createdAt: new Date().toISOString()
-  };
-
-  formSubmissions.unshift(newSub);
-  res.status(201).json(newSub);
+  const created = await prisma.hrFormSubmission.create({
+    data: {
+      id: `SUB-${Date.now().toString().slice(-5)}`,
+      formId: formId || 'FRM-01',
+      formName: formName || 'Standard Form',
+      employeeName: employeeName || 'Employee',
+      department: department || 'General',
+      submissionDate: new Date().toISOString().split('T')[0],
+      dataJson: JSON.stringify(submissionData || {}),
+      status: 'Pending Review'
+    }
+  });
+  res.status(201).json(formatSubmission(created));
 });
 
-router.put('/forms/submissions/:id/status', (req, res) => {
-  const sub = formSubmissions.find(s => s.id === req.params.id);
-  if (!sub) return res.status(404).json({ error: 'Submission not found' });
-
+router.put('/forms/submissions/:id/status', async (req, res) => {
+  const existing = await prisma.hrFormSubmission.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Submission not found' });
   const { status, reviewedBy } = req.body;
-  sub.status = status;
-  sub.reviewedBy = reviewedBy || 'HR Admin';
-  sub.reviewedAt = new Date().toISOString();
-  res.json(sub);
+  const updated = await prisma.hrFormSubmission.update({
+    where: { id: req.params.id },
+    data: {
+      status,
+      reviewedBy: reviewedBy || 'HR Admin',
+      reviewedAt: new Date().toISOString()
+    }
+  });
+  res.json(formatSubmission(updated));
 });
 
-router.put('/forms/submissions/:id', (req, res) => {
-  const sub = formSubmissions.find(s => s.id === req.params.id);
-  if (!sub) return res.status(404).json({ error: 'Submission not found' });
-  Object.assign(sub, req.body);
-  res.json(sub);
+router.put('/forms/submissions/:id', async (req, res) => {
+  const existing = await prisma.hrFormSubmission.findUnique({ where: { id: req.params.id } });
+  if (!existing) return res.status(404).json({ error: 'Submission not found' });
+  const { status, employeeName, department, formName } = req.body;
+  const updated = await prisma.hrFormSubmission.update({
+    where: { id: req.params.id },
+    data: {
+      ...(status !== undefined ? { status } : {}),
+      ...(employeeName !== undefined ? { employeeName } : {}),
+      ...(department !== undefined ? { department } : {}),
+      ...(formName !== undefined ? { formName } : {})
+    }
+  });
+  res.json(formatSubmission(updated));
 });
 
-router.delete('/forms/submissions/:id', (req, res) => {
-  formSubmissions = formSubmissions.filter(s => s.id !== req.params.id);
+router.delete('/forms/submissions/:id', async (req, res) => {
+  await prisma.hrFormSubmission.deleteMany({ where: { id: req.params.id } });
   res.json({ message: 'Submission deleted successfully' });
 });
 
@@ -596,16 +649,26 @@ router.delete('/forms/submissions/:id', (req, res) => {
 // 8. OVERVIEW STATS (Aggregated)
 // ==========================================
 
-router.get('/overview-stats', (req, res) => {
+router.get('/overview-stats', async (req, res) => {
+  const [totalEmployees, activeDocuments, announcements, activeSurveys, labourLawReports, lettersGenerated, formSubmissions] = await Promise.all([
+    prisma.user.count().catch(() => 0),
+    prisma.hrDocument.count().catch(() => 0),
+    prisma.hrCommunication.count().catch(() => 0),
+    prisma.hrSurvey.count().catch(() => 0),
+    prisma.statutoryReport.count().catch(() => 0),
+    prisma.hrLetterHistory.count().catch(() => 0),
+    prisma.hrFormSubmission.count().catch(() => 0)
+  ]);
+
   res.json({
-    totalEmployees: employees.length,
-    activeDocuments: documents.length,
-    announcements: communications.length,
-    activeSurveys: surveys.length,
-    totalKudos: kudos.length,
-    labourLawReports: statutoryReports.length,
-    lettersGenerated: letterHistory.length,
-    formSubmissions: formSubmissions.length
+    totalEmployees,
+    activeDocuments,
+    announcements,
+    activeSurveys,
+    totalKudos: cpmKudos.length,
+    labourLawReports,
+    lettersGenerated,
+    formSubmissions
   });
 });
 

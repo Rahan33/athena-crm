@@ -1,3 +1,0 @@
-import React from 'react';
-import { Bot, Terminal, Cpu } from 'lucide-react';
-export default function Agents() { return <div className="p-8"><h1 className="text-2xl font-bold mb-4"><Bot className="inline mr-2 text-purple-600"/>AI Agents & MCP</h1><div className="bg-slate-900 text-slate-300 p-6 rounded-xl font-mono text-sm h-64 overflow-y-auto"><div className="text-emerald-400 mb-2">Initialize Subagent: Research [ID: 10x-a4b]</div><div className="mb-2">Agent: "I have reviewed the codebase and identified 4 missing components."</div><div className="text-emerald-400 mb-2">Tool Call: write_to_file (src/pages/NewModule.tsx)</div><div>Agent: "Component successfully written."</div></div></div>; }

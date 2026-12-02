@@ -74,37 +74,6 @@ router.post('/customers', async (req, res) => {
 });
 
 // =======================
-// SALES DOCUMENTS (Quotes, Invoices)
-// =======================
-
-router.get('/sales', async (req, res) => {
-  try {
-    const docs = await prisma.salesDocument.findMany({
-      include: { 
-        customer: { select: { name: true, company: true } },
-        createdBy: { select: { name: true } }
-      },
-      orderBy: { createdAt: 'desc' }
-    });
-    res.json(docs);
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to fetch sales documents' });
-  }
-});
-
-router.post('/sales', async (req, res) => {
-  try {
-    const { type, customerId, createdById, totalAmount, discount, status, items } = req.body;
-    const doc = await prisma.salesDocument.create({
-      data: { type, customerId, createdById, totalAmount, discount, status, items: JSON.stringify(items) }
-    });
-    res.json(doc);
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to create sales document' });
-  }
-});
-
-// =======================
 // COMMUNICATIONS LOG
 // =======================
 
@@ -233,150 +202,135 @@ router.delete('/leads/:id', async (req, res) => {
   }
 });
 
-// =======================
-// SALES DOCUMENTS CRUD EXTENSIONS
-// =======================
+// ==========================================
+// 1. UNIFIED TICKET MANAGER (CRM + IT SERVICEDESK)
+// ==========================================
 
-router.put('/sales/:id', async (req, res) => {
+function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
   try {
-    const { type, totalAmount, discount, status, items } = req.body;
-    const updated = await prisma.salesDocument.update({
-      where: { id: req.params.id },
-      data: {
-        type,
-        totalAmount: totalAmount !== undefined ? Number(totalAmount) : undefined,
-        discount: discount !== undefined ? Number(discount) : undefined,
-        status,
-        items: items ? JSON.stringify(items) : undefined
-      }
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function formatTicket(t: any) {
+  return {
+    id: t.id,
+    ticketNumber: t.ticketNumber || `TCK-${t.id.slice(0, 6).toUpperCase()}`,
+    customerId: t.customerId,
+    customerName: t.customerName || t.customer?.name || 'Internal Staff / Client',
+    customerEmail: t.customerEmail || t.customer?.email || '',
+    subject: t.subject,
+    description: t.description,
+    priority: t.priority || 'Medium',
+    category: t.category || 'Technical Support',
+    status: t.status || 'Open',
+    assignedTo: t.assignedToName || t.assignedTo?.name || 'Unassigned Support Agent',
+    slaHours: t.slaHours || 24,
+    resolutionNotes: t.resolutionNotes || '',
+    workOrder: safeParseJson(t.workOrderJson, null),
+    createdAt: t.createdAt,
+    updatedAt: t.updatedAt
+  };
+}
+
+function formatCallLog(c: any) {
+  return {
+    id: c.id,
+    callId: c.callId,
+    contactName: c.contactName,
+    phoneNumber: c.phoneNumber,
+    direction: c.direction,
+    durationSeconds: c.durationSeconds,
+    status: c.status,
+    agentName: c.agentName,
+    timestamp: c.timestamp instanceof Date ? c.timestamp.toISOString() : c.timestamp,
+    recordingUrl: c.recordingUrl,
+    recordingDuration: c.recordingDuration,
+    hasRecording: c.hasRecording,
+    transcript: safeParseJson(c.transcriptJson, []),
+    sentiment: c.sentiment,
+    notes: c.notes,
+    tags: safeParseJson(c.tagsJson, [])
+  };
+}
+
+router.get('/tickets', async (req, res) => {
+  try {
+    const rows = await prisma.supportTicket.findMany({
+      include: { customer: true, assignedTo: true },
+      orderBy: { createdAt: 'desc' }
     });
-    res.json(updated);
+    res.json(rows.map(formatTicket));
   } catch (err) {
-    res.status(500).json({ error: 'Failed to update sales document' });
+    res.status(500).json({ error: 'Failed to fetch support tickets' });
   }
 });
 
-router.delete('/sales/:id', async (req, res) => {
+router.post('/tickets', async (req, res) => {
   try {
-    const salesDocumentId = req.params.id;
-    await prisma.payment.deleteMany({ where: { salesDocumentId } });
-    await prisma.salesDocument.delete({ where: { id: salesDocumentId } });
-    res.json({ message: 'Sales document deleted successfully' });
-  } catch (err) {
-    console.error('Delete sales document error:', err);
-    res.status(500).json({ error: 'Failed to delete sales document' });
-  }
-});
-
-// ==========================================
-// IN-MEMORY CRM EXPANSION DATA STORES (INIT 0)
-// ==========================================
-
-let supportTickets: any[] = [];
-let deals: any[] = [];
-let quotes: any[] = [];
-let goals: any[] = [];
-let campaigns: any[] = [];
-export const TelephonyStore = { calls: [] };
-
-// ==========================================
-// 1. TICKET MANAGER (SUPPORT DESK)
-// ==========================================
-
-router.get('/tickets', (req, res) => {
-  res.json(supportTickets);
-});
-
-router.post('/tickets', (req, res) => {
-  try {
-    const { 
-      customerName, 
-      customerEmail, 
-      customerId, 
-      subject, 
-      description, 
-      priority, 
-      category, 
-      status, 
-      assignedTo, 
-      slaHours 
+    const {
+      customerName, customerEmail, customerId, subject, description,
+      priority, category, status, assignedTo, slaHours
     } = req.body;
-
-    const newTicket = {
-      id: 'tck-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
-      ticketNumber: 'TCK-' + (1000 + supportTickets.length + 1),
-      customerId: customerId || null,
-      customerName: customerName || 'Valued Customer',
-      customerEmail: customerEmail || 'customer@client.com',
-      subject: subject || 'New Support Ticket',
-      description: description || '',
-      priority: priority || 'Medium', // Low, Medium, High, Urgent
-      category: category || 'Technical Support', // Technical Support, Billing & Invoicing, Feature Request, Account Access, Service Outage
-      status: status || 'Open', // Open, In Progress, Resolved, Closed
-      assignedTo: assignedTo || 'Unassigned Support Agent',
-      slaHours: slaHours !== undefined ? Number(slaHours) : 24,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      resolutionNotes: ''
-    };
-
-    supportTickets.unshift(newTicket);
-    res.status(201).json(newTicket);
+    const count = await prisma.supportTicket.count();
+    const created = await prisma.supportTicket.create({
+      data: {
+        ticketNumber: `TCK-${1001 + count}`,
+        customerId: customerId || null,
+        customerName: customerName || 'Valued Customer',
+        customerEmail: customerEmail || 'customer@client.com',
+        subject: subject || 'New Support Ticket',
+        description: description || '',
+        priority: priority || 'Medium',
+        category: category || 'Technical Support',
+        status: status || 'Open',
+        assignedToName: assignedTo || 'Unassigned Support Agent',
+        slaHours: slaHours !== undefined ? Number(slaHours) : 24
+      },
+      include: { customer: true, assignedTo: true }
+    });
+    res.status(201).json(formatTicket(created));
   } catch (err) {
     res.status(500).json({ error: 'Failed to create support ticket' });
   }
 });
 
-router.put('/tickets/:id', (req, res) => {
+router.put('/tickets/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const index = supportTickets.findIndex(t => t.id === id);
-    if (index === -1) {
-      return res.status(404).json({ error: 'Ticket not found' });
-    }
-
     const {
-      customerName,
-      customerEmail,
-      subject,
-      description,
-      priority,
-      category,
-      status,
-      assignedTo,
-      slaHours,
-      resolutionNotes
+      customerName, customerEmail, subject, description,
+      priority, category, status, assignedTo, slaHours, resolutionNotes
     } = req.body;
-
-    supportTickets[index] = {
-      ...supportTickets[index],
-      ...(customerName !== undefined ? { customerName } : {}),
-      ...(customerEmail !== undefined ? { customerEmail } : {}),
-      ...(subject !== undefined ? { subject } : {}),
-      ...(description !== undefined ? { description } : {}),
-      ...(priority !== undefined ? { priority } : {}),
-      ...(category !== undefined ? { category } : {}),
-      ...(status !== undefined ? { status } : {}),
-      ...(assignedTo !== undefined ? { assignedTo } : {}),
-      ...(slaHours !== undefined ? { slaHours: Number(slaHours) } : {}),
-      ...(resolutionNotes !== undefined ? { resolutionNotes } : {}),
-      updatedAt: new Date().toISOString()
-    };
-
-    res.json(supportTickets[index]);
+    const updated = await prisma.supportTicket.update({
+      where: { id },
+      data: {
+        ...(customerName !== undefined ? { customerName } : {}),
+        ...(customerEmail !== undefined ? { customerEmail } : {}),
+        ...(subject !== undefined ? { subject } : {}),
+        ...(description !== undefined ? { description } : {}),
+        ...(priority !== undefined ? { priority } : {}),
+        ...(category !== undefined ? { category } : {}),
+        ...(status !== undefined ? { status } : {}),
+        ...(assignedTo !== undefined ? { assignedToName: assignedTo } : {}),
+        ...(slaHours !== undefined ? { slaHours: Number(slaHours) } : {}),
+        ...(resolutionNotes !== undefined ? { resolutionNotes } : {})
+      },
+      include: { customer: true, assignedTo: true }
+    });
+    res.json(formatTicket(updated));
   } catch (err) {
     res.status(500).json({ error: 'Failed to update support ticket' });
   }
 });
 
-router.delete('/tickets/:id', (req, res) => {
+router.delete('/tickets/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const initialLen = supportTickets.length;
-    supportTickets = supportTickets.filter(t => t.id !== id);
-    if (supportTickets.length === initialLen) {
-      return res.status(404).json({ error: 'Ticket not found' });
-    }
+    await prisma.supportTicket.delete({ where: { id } });
     res.json({ message: 'Ticket deleted successfully', id });
   } catch (err) {
     res.status(500).json({ error: 'Failed to delete ticket' });
@@ -384,167 +338,161 @@ router.delete('/tickets/:id', (req, res) => {
 });
 
 // 1.1 FIELD SERVICE WORK ORDER ENDPOINTS
-router.post('/tickets/:id/work-order', (req, res) => {
-  const { id } = req.params;
-  const ticket = supportTickets.find(t => t.id === id);
-  if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
+router.post('/tickets/:id/work-order', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const existing = await prisma.supportTicket.findUnique({ where: { id }, include: { customer: true, assignedTo: true } });
+    if (!existing) return res.status(404).json({ error: 'Ticket not found' });
 
-  const {
-    technicianName,
-    technicianPhone,
-    serviceLocation,
-    scheduledDate,
-    workScope,
-    estimatedHours,
-    status = 'Scheduled'
-  } = req.body;
+    const {
+      technicianName, technicianPhone, serviceLocation, scheduledDate,
+      workScope, estimatedHours, status = 'Scheduled'
+    } = req.body;
 
-  ticket.workOrder = {
-    orderNo: `WO-${Date.now().toString().slice(-6)}`,
-    technicianName: technicianName || 'Field Specialist',
-    technicianPhone: technicianPhone || '+91 98765 43210',
-    serviceLocation: serviceLocation || 'Client On-Site Premise',
-    scheduledDate: scheduledDate || new Date().toISOString().split('T')[0],
-    workScope: workScope || ticket.description || 'On-site diagnosis & repair',
-    estimatedHours: Number(estimatedHours) || 2,
-    status, // Scheduled, In-Progress, Completed, Cancelled
-    checkInTime: req.body.checkInTime || null,
-    partsUsed: req.body.partsUsed || [],
-    customerSignature: req.body.customerSignature || null,
-    feedbackRating: req.body.feedbackRating || 5,
-    feedbackNotes: req.body.feedbackNotes || '',
-    invoiceId: null,
-    updatedAt: new Date().toISOString()
-  };
+    const workOrder = {
+      orderNo: `WO-${Date.now().toString().slice(-6)}`,
+      technicianName: technicianName || 'Field Specialist',
+      technicianPhone: technicianPhone || '+91 98765 43210',
+      serviceLocation: serviceLocation || 'Client On-Site Premise',
+      scheduledDate: scheduledDate || new Date().toISOString().split('T')[0],
+      workScope: workScope || existing.description || 'On-site diagnosis & repair',
+      estimatedHours: Number(estimatedHours) || 2,
+      status,
+      checkInTime: req.body.checkInTime || null,
+      partsUsed: req.body.partsUsed || [],
+      customerSignature: req.body.customerSignature || null,
+      feedbackRating: req.body.feedbackRating || 5,
+      feedbackNotes: req.body.feedbackNotes || '',
+      invoiceId: null,
+      updatedAt: new Date().toISOString()
+    };
 
-  ticket.status = 'In Progress';
-  ticket.updatedAt = new Date().toISOString();
-  res.json({ message: 'Field Service Work Order created', ticket });
+    const updated = await prisma.supportTicket.update({
+      where: { id },
+      data: { status: 'In Progress', workOrderJson: JSON.stringify(workOrder) },
+      include: { customer: true, assignedTo: true }
+    });
+    res.json({ message: 'Field Service Work Order created', ticket: formatTicket(updated) });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to create work order' });
+  }
 });
 
-router.post('/tickets/:id/work-order/complete', (req, res) => {
-  const { id } = req.params;
-  const ticket = supportTickets.find(t => t.id === id);
-  if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
-  if (!ticket.workOrder) return res.status(400).json({ error: 'No active work order for this ticket' });
+router.post('/tickets/:id/work-order/complete', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const existing = await prisma.supportTicket.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: 'Ticket not found' });
+    const wo = safeParseJson<any>(existing.workOrderJson, null);
+    if (!wo) return res.status(400).json({ error: 'No active work order for this ticket' });
 
-  const { partsUsed = [], customerSignature, feedbackRating = 5, feedbackNotes = '', laborCharges = 1500 } = req.body;
-  ticket.workOrder.partsUsed = partsUsed;
-  ticket.workOrder.customerSignature = customerSignature || 'SIGNED_BY_CUSTOMER_DIGITALLY';
-  ticket.workOrder.feedbackRating = Number(feedbackRating);
-  ticket.workOrder.feedbackNotes = feedbackNotes;
-  ticket.workOrder.status = 'Completed';
-  ticket.status = 'Resolved';
-  ticket.updatedAt = new Date().toISOString();
+    const { partsUsed = [], customerSignature, feedbackRating = 5, feedbackNotes = '', laborCharges = 1500 } = req.body;
+    wo.partsUsed = partsUsed;
+    wo.customerSignature = customerSignature || 'SIGNED_BY_CUSTOMER_DIGITALLY';
+    wo.feedbackRating = Number(feedbackRating);
+    wo.feedbackNotes = feedbackNotes;
+    wo.status = 'Completed';
 
-  res.json({
-    message: 'Field Work Order successfully completed! Customer signature & feedback recorded.',
-    ticket,
-    laborCharges,
-    partsTotal: partsUsed.reduce((sum: number, p: any) => sum + (Number(p.qty || 1) * Number(p.unitPrice || 0)), 0)
-  });
+    const updated = await prisma.supportTicket.update({
+      where: { id },
+      data: { status: 'Resolved', workOrderJson: JSON.stringify(wo) },
+      include: { customer: true, assignedTo: true }
+    });
+
+    res.json({
+      message: 'Field Work Order successfully completed! Customer signature & feedback recorded.',
+      ticket: formatTicket(updated),
+      laborCharges,
+      partsTotal: partsUsed.reduce((sum: number, p: any) => sum + (Number(p.qty || 1) * Number(p.unitPrice || 0)), 0)
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to complete work order' });
+  }
 });
 
 // ==========================================
 // 2. DEALS PIPELINE
 // ==========================================
 
-router.get('/deals', (req, res) => {
-  res.json(deals);
+router.get('/deals', async (req, res) => {
+  try {
+    const rows = await prisma.crmDeal.findMany({ orderBy: { createdAt: 'desc' } });
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to fetch deals' });
+  }
 });
 
-router.post('/deals', (req, res) => {
+router.post('/deals', async (req, res) => {
   try {
     const {
-      title,
-      company,
-      contactPerson,
-      contactEmail,
-      contactPhone,
-      value,
-      stage,
-      probability,
-      expectedCloseDate,
-      assignedTo,
-      notes
+      title, company, contactPerson, contactEmail, contactPhone,
+      value, stage, probability, expectedCloseDate, assignedTo, notes
     } = req.body;
 
-    const newDeal = {
-      id: 'deal-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
-      title: title || 'New Opportunity',
-      company: company || 'Enterprise Client',
-      contactPerson: contactPerson || '',
-      contactEmail: contactEmail || '',
-      contactPhone: contactPhone || '',
-      value: value !== undefined ? Number(value) : 0,
-      stage: stage || 'Discovery', // Discovery, Qualification, Proposal, Negotiation, Won, Lost
-      probability: probability !== undefined ? Number(probability) : 0,
-      expectedCloseDate: expectedCloseDate || new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0],
-      assignedTo: assignedTo || 'Sales Representative',
-      notes: notes || '',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    };
+    const newDeal = await prisma.crmDeal.create({
+      data: {
+        id: 'deal-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
+        title: title || 'New Opportunity',
+        company: company || 'Enterprise Client',
+        contactPerson: contactPerson || '',
+        contactEmail: contactEmail || '',
+        contactPhone: contactPhone || '',
+        value: value !== undefined ? Number(value) : 0,
+        stage: stage || 'Discovery',
+        probability: probability !== undefined ? Number(probability) : 0,
+        expectedCloseDate: expectedCloseDate || new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0],
+        assignedTo: assignedTo || 'Sales Representative',
+        notes: notes || ''
+      }
+    });
 
-    deals.unshift(newDeal);
     res.status(201).json(newDeal);
   } catch (err) {
     res.status(500).json({ error: 'Failed to create deal' });
   }
 });
 
-router.put('/deals/:id', (req, res) => {
+router.put('/deals/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const index = deals.findIndex(d => d.id === id);
-    if (index === -1) {
-      return res.status(404).json({ error: 'Deal not found' });
-    }
+    const existing = await prisma.crmDeal.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: 'Deal not found' });
 
     const {
-      title,
-      company,
-      contactPerson,
-      contactEmail,
-      contactPhone,
-      value,
-      stage,
-      probability,
-      expectedCloseDate,
-      assignedTo,
-      notes
+      title, company, contactPerson, contactEmail, contactPhone,
+      value, stage, probability, expectedCloseDate, assignedTo, notes
     } = req.body;
 
-    deals[index] = {
-      ...deals[index],
-      ...(title !== undefined ? { title } : {}),
-      ...(company !== undefined ? { company } : {}),
-      ...(contactPerson !== undefined ? { contactPerson } : {}),
-      ...(contactEmail !== undefined ? { contactEmail } : {}),
-      ...(contactPhone !== undefined ? { contactPhone } : {}),
-      ...(value !== undefined ? { value: Number(value) } : {}),
-      ...(stage !== undefined ? { stage } : {}),
-      ...(probability !== undefined ? { probability: Number(probability) } : {}),
-      ...(expectedCloseDate !== undefined ? { expectedCloseDate } : {}),
-      ...(assignedTo !== undefined ? { assignedTo } : {}),
-      ...(notes !== undefined ? { notes } : {}),
-      updatedAt: new Date().toISOString()
-    };
+    const updated = await prisma.crmDeal.update({
+      where: { id },
+      data: {
+        ...(title !== undefined ? { title } : {}),
+        ...(company !== undefined ? { company } : {}),
+        ...(contactPerson !== undefined ? { contactPerson } : {}),
+        ...(contactEmail !== undefined ? { contactEmail } : {}),
+        ...(contactPhone !== undefined ? { contactPhone } : {}),
+        ...(value !== undefined ? { value: Number(value) } : {}),
+        ...(stage !== undefined ? { stage } : {}),
+        ...(probability !== undefined ? { probability: Number(probability) } : {}),
+        ...(expectedCloseDate !== undefined ? { expectedCloseDate } : {}),
+        ...(assignedTo !== undefined ? { assignedTo } : {}),
+        ...(notes !== undefined ? { notes } : {})
+      }
+    });
 
-    res.json(deals[index]);
+    res.json(updated);
   } catch (err) {
     res.status(500).json({ error: 'Failed to update deal' });
   }
 });
 
-router.delete('/deals/:id', (req, res) => {
+router.delete('/deals/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const initialLen = deals.length;
-    deals = deals.filter(d => d.id !== id);
-    if (deals.length === initialLen) {
-      return res.status(404).json({ error: 'Deal not found' });
-    }
+    const existing = await prisma.crmDeal.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: 'Deal not found' });
+    await prisma.crmDeal.delete({ where: { id } });
     res.json({ message: 'Deal deleted successfully', id });
   } catch (err) {
     res.status(500).json({ error: 'Failed to delete deal' });
@@ -552,243 +500,114 @@ router.delete('/deals/:id', (req, res) => {
 });
 
 // 2.1 CONVERT WON DEAL TO ERP INVOICE
-router.post('/deals/:id/convert-to-invoice', (req, res) => {
-  const { id } = req.params;
-  const deal = deals.find(d => d.id === id);
-  if (!deal) return res.status(404).json({ error: 'Deal not found' });
-
-  deal.stage = 'Won';
-  deal.probability = 100;
-  deal.updatedAt = new Date().toISOString();
-
-  res.json({
-    message: `Deal "${deal.title}" marked as Won! Ready for billing.`,
-    deal,
-    invoiceDraft: {
-      customerName: deal.company || deal.contactPerson || 'Enterprise Client',
-      customerEmail: deal.contactEmail || 'billing@client.com',
-      customerPhone: deal.contactPhone || '',
-      totalAmount: deal.value,
-      notes: `Generated from Won Deal: ${deal.title} (Ref: ${deal.id})`
-    }
-  });
-});
-
-// ==========================================
-// 3. QUOTES GENERATOR
-// ==========================================
-
-router.get('/quotes', (req, res) => {
-  res.json(quotes);
-});
-
-router.post('/quotes', (req, res) => {
-  try {
-    const {
-      dealId,
-      customerName,
-      customerEmail,
-      customerCompany,
-      validUntil,
-      status,
-      items,
-      subtotal,
-      taxAmount,
-      discountAmount,
-      total,
-      notes,
-      terms
-    } = req.body;
-
-    const parsedItems = Array.isArray(items) ? items : [];
-    const calculatedSubtotal = subtotal !== undefined ? Number(subtotal) : parsedItems.reduce((acc, it) => acc + ((Number(it.quantity) || 1) * (Number(it.unitPrice) || 0)), 0);
-    const calculatedTax = taxAmount !== undefined ? Number(taxAmount) : 0;
-    const calculatedDiscount = discountAmount !== undefined ? Number(discountAmount) : 0;
-    const calculatedTotal = total !== undefined ? Number(total) : (calculatedSubtotal + calculatedTax - calculatedDiscount);
-
-    const newQuote = {
-      id: 'quote-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
-      quoteNumber: 'QT-' + new Date().getFullYear() + '-' + (100 + quotes.length + 1),
-      dealId: dealId || null,
-      customerName: customerName || 'Valued Customer',
-      customerEmail: customerEmail || 'client@business.com',
-      customerCompany: customerCompany || '',
-      validUntil: validUntil || new Date(Date.now() + 15 * 86400000).toISOString().split('T')[0],
-      status: status || 'Draft', // Draft, Sent, Accepted, Declined
-      items: parsedItems,
-      subtotal: calculatedSubtotal,
-      taxAmount: calculatedTax,
-      discountAmount: calculatedDiscount,
-      total: calculatedTotal,
-      notes: notes || 'Thank you for your business. Quotation is valid for 15 days.',
-      terms: terms || 'Standard payment terms: 50% advance, balance on delivery.',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    };
-
-    quotes.unshift(newQuote);
-    res.status(201).json(newQuote);
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to create quote' });
-  }
-});
-
-router.put('/quotes/:id', (req, res) => {
+router.post('/deals/:id/convert-to-invoice', async (req, res) => {
   try {
     const { id } = req.params;
-    const index = quotes.findIndex(q => q.id === id);
-    if (index === -1) {
-      return res.status(404).json({ error: 'Quote not found' });
-    }
+    const existing = await prisma.crmDeal.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: 'Deal not found' });
 
-    const {
-      customerName,
-      customerEmail,
-      customerCompany,
-      validUntil,
-      status,
-      items,
-      subtotal,
-      taxAmount,
-      discountAmount,
-      total,
-      notes,
-      terms
-    } = req.body;
+    const deal = await prisma.crmDeal.update({
+      where: { id },
+      data: { stage: 'Won', probability: 100 }
+    });
 
-    quotes[index] = {
-      ...quotes[index],
-      ...(customerName !== undefined ? { customerName } : {}),
-      ...(customerEmail !== undefined ? { customerEmail } : {}),
-      ...(customerCompany !== undefined ? { customerCompany } : {}),
-      ...(validUntil !== undefined ? { validUntil } : {}),
-      ...(status !== undefined ? { status } : {}),
-      ...(items !== undefined ? { items } : {}),
-      ...(subtotal !== undefined ? { subtotal: Number(subtotal) } : {}),
-      ...(taxAmount !== undefined ? { taxAmount: Number(taxAmount) } : {}),
-      ...(discountAmount !== undefined ? { discountAmount: Number(discountAmount) } : {}),
-      ...(total !== undefined ? { total: Number(total) } : {}),
-      ...(notes !== undefined ? { notes } : {}),
-      ...(terms !== undefined ? { terms } : {}),
-      updatedAt: new Date().toISOString()
-    };
-
-    res.json(quotes[index]);
+    res.json({
+      message: `Deal "${deal.title}" marked as Won! Ready for billing.`,
+      deal,
+      invoiceDraft: {
+        customerName: deal.company || deal.contactPerson || 'Enterprise Client',
+        customerEmail: deal.contactEmail || 'billing@client.com',
+        customerPhone: deal.contactPhone || '',
+        totalAmount: deal.value,
+        notes: `Generated from Won Deal: ${deal.title} (Ref: ${deal.id})`
+      }
+    });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to update quote' });
-  }
-});
-
-router.delete('/quotes/:id', (req, res) => {
-  try {
-    const { id } = req.params;
-    const initialLen = quotes.length;
-    quotes = quotes.filter(q => q.id !== id);
-    if (quotes.length === initialLen) {
-      return res.status(404).json({ error: 'Quote not found' });
-    }
-    res.json({ message: 'Quote deleted successfully', id });
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to delete quote' });
+    res.status(500).json({ error: 'Failed to convert deal' });
   }
 });
 
 // ==========================================
-// 4. GOALS & TARGETS
+// 3. GOALS & TARGETS
 // ==========================================
 
-router.get('/goals', (req, res) => {
-  res.json(goals);
+router.get('/goals', async (req, res) => {
+  try {
+    const rows = await prisma.crmGoal.findMany({ orderBy: { createdAt: 'desc' } });
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to fetch goals' });
+  }
 });
 
-router.post('/goals', (req, res) => {
+router.post('/goals', async (req, res) => {
   try {
     const {
-      title,
-      targetType,
-      targetAmount,
-      achievedAmount,
-      period,
-      startDate,
-      endDate,
-      assignedTo,
-      status,
-      notes
+      title, targetType, targetAmount, achievedAmount, period,
+      startDate, endDate, assignedTo, status, notes
     } = req.body;
 
-    const newGoal = {
-      id: 'goal-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
-      title: title || 'Sales Quota Target',
-      targetType: targetType || 'Revenue', // Revenue, Deals Closed, New Leads, Customer Retention
-      targetAmount: targetAmount !== undefined ? Number(targetAmount) : 0,
-      achievedAmount: achievedAmount !== undefined ? Number(achievedAmount) : 0,
-      period: period || 'Q1 2026',
-      startDate: startDate || new Date().toISOString().split('T')[0],
-      endDate: endDate || new Date(Date.now() + 90 * 86400000).toISOString().split('T')[0],
-      assignedTo: assignedTo || 'Sales Team',
-      status: status || 'In Progress', // In Progress, Achieved, At Risk, Deferred
-      notes: notes || '',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    };
+    const newGoal = await prisma.crmGoal.create({
+      data: {
+        id: 'goal-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
+        title: title || 'Sales Quota Target',
+        targetType: targetType || 'Revenue',
+        targetAmount: targetAmount !== undefined ? Number(targetAmount) : 0,
+        achievedAmount: achievedAmount !== undefined ? Number(achievedAmount) : 0,
+        period: period || 'Q1 2026',
+        startDate: startDate || new Date().toISOString().split('T')[0],
+        endDate: endDate || new Date(Date.now() + 90 * 86400000).toISOString().split('T')[0],
+        assignedTo: assignedTo || 'Sales Team',
+        status: status || 'In Progress',
+        notes: notes || ''
+      }
+    });
 
-    goals.unshift(newGoal);
     res.status(201).json(newGoal);
   } catch (err) {
     res.status(500).json({ error: 'Failed to create goal' });
   }
 });
 
-router.put('/goals/:id', (req, res) => {
+router.put('/goals/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const index = goals.findIndex(g => g.id === id);
-    if (index === -1) {
-      return res.status(404).json({ error: 'Goal not found' });
-    }
+    const existing = await prisma.crmGoal.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: 'Goal not found' });
 
     const {
-      title,
-      targetType,
-      targetAmount,
-      achievedAmount,
-      period,
-      startDate,
-      endDate,
-      assignedTo,
-      status,
-      notes
+      title, targetType, targetAmount, achievedAmount, period,
+      startDate, endDate, assignedTo, status, notes
     } = req.body;
 
-    goals[index] = {
-      ...goals[index],
-      ...(title !== undefined ? { title } : {}),
-      ...(targetType !== undefined ? { targetType } : {}),
-      ...(targetAmount !== undefined ? { targetAmount: Number(targetAmount) } : {}),
-      ...(achievedAmount !== undefined ? { achievedAmount: Number(achievedAmount) } : {}),
-      ...(period !== undefined ? { period } : {}),
-      ...(startDate !== undefined ? { startDate } : {}),
-      ...(endDate !== undefined ? { endDate } : {}),
-      ...(assignedTo !== undefined ? { assignedTo } : {}),
-      ...(status !== undefined ? { status } : {}),
-      ...(notes !== undefined ? { notes } : {}),
-      updatedAt: new Date().toISOString()
-    };
+    const updated = await prisma.crmGoal.update({
+      where: { id },
+      data: {
+        ...(title !== undefined ? { title } : {}),
+        ...(targetType !== undefined ? { targetType } : {}),
+        ...(targetAmount !== undefined ? { targetAmount: Number(targetAmount) } : {}),
+        ...(achievedAmount !== undefined ? { achievedAmount: Number(achievedAmount) } : {}),
+        ...(period !== undefined ? { period } : {}),
+        ...(startDate !== undefined ? { startDate } : {}),
+        ...(endDate !== undefined ? { endDate } : {}),
+        ...(assignedTo !== undefined ? { assignedTo } : {}),
+        ...(status !== undefined ? { status } : {}),
+        ...(notes !== undefined ? { notes } : {})
+      }
+    });
 
-    res.json(goals[index]);
+    res.json(updated);
   } catch (err) {
     res.status(500).json({ error: 'Failed to update goal' });
   }
 });
 
-router.delete('/goals/:id', (req, res) => {
+router.delete('/goals/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const initialLen = goals.length;
-    goals = goals.filter(g => g.id !== id);
-    if (goals.length === initialLen) {
-      return res.status(404).json({ error: 'Goal not found' });
-    }
+    const existing = await prisma.crmGoal.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: 'Goal not found' });
+    await prisma.crmGoal.delete({ where: { id } });
     res.json({ message: 'Goal deleted successfully', id });
   } catch (err) {
     res.status(500).json({ error: 'Failed to delete goal' });
@@ -799,106 +618,87 @@ router.delete('/goals/:id', (req, res) => {
 // 5. CAMPAIGNS (MARKETING ENGINE)
 // ==========================================
 
-router.get('/campaigns', (req, res) => {
-  res.json(campaigns);
+router.get('/campaigns', async (req, res) => {
+  try {
+    const rows = await prisma.crmCampaign.findMany({ orderBy: { createdAt: 'desc' } });
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to fetch campaigns' });
+  }
 });
 
-router.post('/campaigns', (req, res) => {
+router.post('/campaigns', async (req, res) => {
   try {
     const {
-      name,
-      type,
-      status,
-      budget,
-      actualSpend,
-      leadsGenerated,
-      conversions,
-      revenueGenerated,
-      startDate,
-      endDate,
-      targetAudience,
-      notes
+      name, type, status, budget, actualSpend, leadsGenerated,
+      conversions, revenueGenerated, startDate, endDate, targetAudience, notes
     } = req.body;
 
-    const newCampaign = {
-      id: 'cmp-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
-      name: name || 'Marketing Growth Campaign',
-      type: type || 'Email Blast', // Email Blast, LinkedIn Ads, Google Search, Cold Outreach, Webinar, Trade Show
-      status: status || 'Planning', // Planning, Active, Completed, Paused
-      budget: budget !== undefined ? Number(budget) : 0,
-      actualSpend: actualSpend !== undefined ? Number(actualSpend) : 0,
-      leadsGenerated: leadsGenerated !== undefined ? Number(leadsGenerated) : 0,
-      conversions: conversions !== undefined ? Number(conversions) : 0,
-      revenueGenerated: revenueGenerated !== undefined ? Number(revenueGenerated) : 0,
-      startDate: startDate || new Date().toISOString().split('T')[0],
-      endDate: endDate || new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0],
-      targetAudience: targetAudience || 'Enterprise Decision Makers',
-      notes: notes || '',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    };
+    const newCampaign = await prisma.crmCampaign.create({
+      data: {
+        id: 'cmp-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
+        name: name || 'Marketing Growth Campaign',
+        type: type || 'Email Blast',
+        status: status || 'Planning',
+        budget: budget !== undefined ? Number(budget) : 0,
+        actualSpend: actualSpend !== undefined ? Number(actualSpend) : 0,
+        leadsGenerated: leadsGenerated !== undefined ? Number(leadsGenerated) : 0,
+        conversions: conversions !== undefined ? Number(conversions) : 0,
+        revenueGenerated: revenueGenerated !== undefined ? Number(revenueGenerated) : 0,
+        startDate: startDate || new Date().toISOString().split('T')[0],
+        endDate: endDate || new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0],
+        targetAudience: targetAudience || 'Enterprise Decision Makers',
+        notes: notes || ''
+      }
+    });
 
-    campaigns.unshift(newCampaign);
     res.status(201).json(newCampaign);
   } catch (err) {
     res.status(500).json({ error: 'Failed to create campaign' });
   }
 });
 
-router.put('/campaigns/:id', (req, res) => {
+router.put('/campaigns/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const index = campaigns.findIndex(c => c.id === id);
-    if (index === -1) {
-      return res.status(404).json({ error: 'Campaign not found' });
-    }
+    const existing = await prisma.crmCampaign.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: 'Campaign not found' });
 
     const {
-      name,
-      type,
-      status,
-      budget,
-      actualSpend,
-      leadsGenerated,
-      conversions,
-      revenueGenerated,
-      startDate,
-      endDate,
-      targetAudience,
-      notes
+      name, type, status, budget, actualSpend, leadsGenerated,
+      conversions, revenueGenerated, startDate, endDate, targetAudience, notes
     } = req.body;
 
-    campaigns[index] = {
-      ...campaigns[index],
-      ...(name !== undefined ? { name } : {}),
-      ...(type !== undefined ? { type } : {}),
-      ...(status !== undefined ? { status } : {}),
-      ...(budget !== undefined ? { budget: Number(budget) } : {}),
-      ...(actualSpend !== undefined ? { actualSpend: Number(actualSpend) } : {}),
-      ...(leadsGenerated !== undefined ? { leadsGenerated: Number(leadsGenerated) } : {}),
-      ...(conversions !== undefined ? { conversions: Number(conversions) } : {}),
-      ...(revenueGenerated !== undefined ? { revenueGenerated: Number(revenueGenerated) } : {}),
-      ...(startDate !== undefined ? { startDate } : {}),
-      ...(endDate !== undefined ? { endDate } : {}),
-      ...(targetAudience !== undefined ? { targetAudience } : {}),
-      ...(notes !== undefined ? { notes } : {}),
-      updatedAt: new Date().toISOString()
-    };
+    const updated = await prisma.crmCampaign.update({
+      where: { id },
+      data: {
+        ...(name !== undefined ? { name } : {}),
+        ...(type !== undefined ? { type } : {}),
+        ...(status !== undefined ? { status } : {}),
+        ...(budget !== undefined ? { budget: Number(budget) } : {}),
+        ...(actualSpend !== undefined ? { actualSpend: Number(actualSpend) } : {}),
+        ...(leadsGenerated !== undefined ? { leadsGenerated: Number(leadsGenerated) } : {}),
+        ...(conversions !== undefined ? { conversions: Number(conversions) } : {}),
+        ...(revenueGenerated !== undefined ? { revenueGenerated: Number(revenueGenerated) } : {}),
+        ...(startDate !== undefined ? { startDate } : {}),
+        ...(endDate !== undefined ? { endDate } : {}),
+        ...(targetAudience !== undefined ? { targetAudience } : {}),
+        ...(notes !== undefined ? { notes } : {})
+      }
+    });
 
-    res.json(campaigns[index]);
+    res.json(updated);
   } catch (err) {
     res.status(500).json({ error: 'Failed to update campaign' });
   }
 });
 
-router.delete('/campaigns/:id', (req, res) => {
+router.delete('/campaigns/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const initialLen = campaigns.length;
-    campaigns = campaigns.filter(c => c.id !== id);
-    if (campaigns.length === initialLen) {
-      return res.status(404).json({ error: 'Campaign not found' });
-    }
+    const existing = await prisma.crmCampaign.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: 'Campaign not found' });
+    await prisma.crmCampaign.delete({ where: { id } });
     res.json({ message: 'Campaign deleted successfully', id });
   } catch (err) {
     res.status(500).json({ error: 'Failed to delete campaign' });
@@ -909,105 +709,89 @@ router.delete('/campaigns/:id', (req, res) => {
 // 6. CLOUD TELEPHONY & CALL RECORDINGS
 // ==========================================
 
-router.get('/telephony/calls', (req, res) => {
-  res.json(TelephonyStore.calls);
+router.get('/telephony/calls', async (req, res) => {
+  try {
+    const rows = await prisma.telephonyCallLog.findMany({ orderBy: { timestamp: 'desc' } });
+    res.json(rows.map(formatCallLog));
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to fetch telephony calls' });
+  }
 });
 
-router.post('/telephony/calls', (req, res) => {
+router.post('/telephony/calls', async (req, res) => {
   try {
     const {
-      contactName,
-      phoneNumber,
-      direction,
-      durationSeconds,
-      status,
-      agentName,
-      recordingUrl,
-      recordingDuration,
-      hasRecording,
-      transcript,
-      sentiment,
-      notes,
-      tags
+      contactName, phoneNumber, direction, durationSeconds, status, agentName,
+      recordingUrl, recordingDuration, hasRecording, transcript, sentiment, notes, tags
     } = req.body;
 
-    const newCall = {
-      id: 'call-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
-      callId: 'TEL-' + Date.now().toString().slice(-6),
-      contactName: contactName || 'Customer Prospect',
-      phoneNumber: phoneNumber || '+1 (555) 000-0000',
-      direction: direction || 'Outbound', // Inbound, Outbound
-      durationSeconds: durationSeconds !== undefined ? Number(durationSeconds) : 0,
-      status: status || 'Completed', // Completed, Missed, Busy, Voicemail, Failed
-      agentName: agentName || 'Support Representative',
-      timestamp: new Date().toISOString(),
-      recordingUrl: recordingUrl || null,
-      recordingDuration: recordingDuration !== undefined ? Number(recordingDuration) : (durationSeconds || 0),
-      hasRecording: hasRecording !== undefined ? Boolean(hasRecording) : true,
-      transcript: Array.isArray(transcript) ? transcript : [
-        { speaker: 'Agent', time: '00:03', text: 'Thank you for calling Enterprise Support. How may I assist you today?' },
-        { speaker: 'Customer', time: '00:08', text: 'Hello, I wanted to inquire about the latest SLA terms and pricing details.' },
-        { speaker: 'Agent', time: '00:15', text: 'Certainly! I have your account details right here. Let me walk you through the options.' }
-      ],
-      sentiment: sentiment || 'Positive', // Positive, Neutral, Escalation
-      notes: notes || '',
-      tags: Array.isArray(tags) ? tags : ['Inquiry', 'Verified']
-    };
+    const defaultTranscript = [
+      { speaker: 'Agent', time: '00:03', text: 'Thank you for calling Enterprise Support. How may I assist you today?' },
+      { speaker: 'Customer', time: '00:08', text: 'Hello, I wanted to inquire about the latest SLA terms and pricing details.' },
+      { speaker: 'Agent', time: '00:15', text: 'Certainly! I have your account details right here. Let me walk you through the options.' }
+    ];
 
-    TelephonyStore.calls.unshift(newCall);
-    res.status(201).json(newCall);
+    const created = await prisma.telephonyCallLog.create({
+      data: {
+        id: 'call-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
+        callId: 'TEL-' + Date.now().toString().slice(-6),
+        contactName: contactName || 'Customer Prospect',
+        phoneNumber: phoneNumber || '+1 (555) 000-0000',
+        direction: direction || 'Outbound',
+        durationSeconds: durationSeconds !== undefined ? Number(durationSeconds) : 0,
+        status: status || 'Completed',
+        agentName: agentName || 'Support Representative',
+        recordingUrl: recordingUrl || null,
+        recordingDuration: recordingDuration !== undefined ? Number(recordingDuration) : (Number(durationSeconds) || 0),
+        hasRecording: hasRecording !== undefined ? Boolean(hasRecording) : true,
+        transcriptJson: JSON.stringify(Array.isArray(transcript) ? transcript : defaultTranscript),
+        sentiment: sentiment || 'Positive',
+        notes: notes || '',
+        tagsJson: JSON.stringify(Array.isArray(tags) ? tags : ['Inquiry', 'Verified'])
+      }
+    });
+
+    res.status(201).json(formatCallLog(created));
   } catch (err) {
     res.status(500).json({ error: 'Failed to log telephony call' });
   }
 });
 
-router.put('/telephony/calls/:id', (req, res) => {
+router.put('/telephony/calls/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const index = TelephonyStore.calls.findIndex(c => c.id === id);
-    if (index === -1) {
-      return res.status(404).json({ error: 'Call record not found' });
-    }
+    const existing = await prisma.telephonyCallLog.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: 'Call record not found' });
 
-    const {
-      contactName,
-      phoneNumber,
-      direction,
-      durationSeconds,
-      status,
-      agentName,
-      notes,
-      sentiment,
-      tags
-    } = req.body;
+    const { contactName, phoneNumber, direction, durationSeconds, status, agentName, notes, sentiment, tags } = req.body;
 
-    TelephonyStore.calls[index] = {
-      ...TelephonyStore.calls[index],
-      ...(contactName !== undefined ? { contactName } : {}),
-      ...(phoneNumber !== undefined ? { phoneNumber } : {}),
-      ...(direction !== undefined ? { direction } : {}),
-      ...(durationSeconds !== undefined ? { durationSeconds: Number(durationSeconds) } : {}),
-      ...(status !== undefined ? { status } : {}),
-      ...(agentName !== undefined ? { agentName } : {}),
-      ...(notes !== undefined ? { notes } : {}),
-      ...(sentiment !== undefined ? { sentiment } : {}),
-      ...(tags !== undefined ? { tags } : {})
-    };
+    const updated = await prisma.telephonyCallLog.update({
+      where: { id },
+      data: {
+        ...(contactName !== undefined ? { contactName } : {}),
+        ...(phoneNumber !== undefined ? { phoneNumber } : {}),
+        ...(direction !== undefined ? { direction } : {}),
+        ...(durationSeconds !== undefined ? { durationSeconds: Number(durationSeconds) } : {}),
+        ...(status !== undefined ? { status } : {}),
+        ...(agentName !== undefined ? { agentName } : {}),
+        ...(notes !== undefined ? { notes } : {}),
+        ...(sentiment !== undefined ? { sentiment } : {}),
+        ...(tags !== undefined ? { tagsJson: JSON.stringify(tags) } : {})
+      }
+    });
 
-    res.json(TelephonyStore.calls[index]);
+    res.json(formatCallLog(updated));
   } catch (err) {
     res.status(500).json({ error: 'Failed to update telephony call' });
   }
 });
 
-router.delete('/telephony/calls/:id', (req, res) => {
+router.delete('/telephony/calls/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const initialLen = TelephonyStore.calls.length;
-    TelephonyStore.calls = TelephonyStore.calls.filter(c => c.id !== id);
-    if (TelephonyStore.calls.length === initialLen) {
-      return res.status(404).json({ error: 'Call record not found' });
-    }
+    const existing = await prisma.telephonyCallLog.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: 'Call record not found' });
+    await prisma.telephonyCallLog.delete({ where: { id } });
     res.json({ message: 'Call record deleted successfully', id });
   } catch (err) {
     res.status(500).json({ error: 'Failed to delete call record' });

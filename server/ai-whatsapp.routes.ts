@@ -1,25 +1,38 @@
 import { Router } from 'express';
 import { PrismaClient } from '@prisma/client';
-import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
+import makeWASocket, { useMultiFileAuthState as loadBaileysAuthState, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
 import pino from 'pino';
+import twilio from 'twilio';
+import { twilioConfig } from './env';
+import { generateAICompletion, type AIProviderId } from './ai.service';
 
 const router = Router();
 const prisma = new PrismaClient();
 
+
 // --------------------------------------------------------
-// IN-MEMORY STATE FOR WHATSAPP WEB CONNECTION
+// IN-MEMORY SOCKET STATE FOR WHATSAPP WEB CONNECTION
 // --------------------------------------------------------
 let waSocket: any = null;
 let currentQR: string | null = null;
 let connectionStatus: 'disconnected' | 'connecting' | 'connected' = 'disconnected';
 let activeUserNumber: string | null = null;
 
-// Fake interaction logs for the UI dashboard (same as before)
-let interactionLogs = [
-  { customerName: "Sarah Jenkins", channel: "WhatsApp", timestamp: new Date(Date.now() - 120000).toISOString(), inboundMessage: "Hey, do you have any ergonomic chairs in stock?", aiResponse: "Hello Sarah! Yes, we have the 'Ergonomic Office Chair' in stock for $199.50. Would you like me to reserve one for you?" },
-  { customerName: "Michael Chang", channel: "WhatsApp", timestamp: new Date(Date.now() - 360000).toISOString(), inboundMessage: "My order #1024 hasn't arrived yet.", aiResponse: "Hi Michael, let me check that for you. It looks like Order #1024 is out for delivery today and should arrive by 5 PM." }
-];
+async function generateWhatsAppReply(inboundText: string, provider: AIProviderId = 'auto', model?: string, apiKey?: string) {
+  const products = await prisma.product.findMany({ take: 12, select: { name: true, sku: true, price: true, stock: true } }).catch(() => []);
+  const catalogContext = products.length > 0
+    ? products.map(p => `${p.name} (SKU: ${p.sku}, Price: ${p.price}, Stock: ${p.stock})`).join('; ')
+    : 'No catalog items configured yet.';
+
+  return generateAICompletion({
+    provider,
+    model,
+    apiKey,
+    systemPrompt: `You are Athena Business OS WhatsApp AI Assistant. Reply concisely, politely, and accurately to customer WhatsApp messages using the live product inventory below. Never invent prices or order numbers.\nLive Catalog: ${catalogContext}`,
+    prompt: inboundText
+  });
+}
 
 async function startWhatsAppWeb() {
   if (connectionStatus === 'connected' || connectionStatus === 'connecting') return;
@@ -28,7 +41,7 @@ async function startWhatsAppWeb() {
   currentQR = null;
 
   try {
-    const { state, saveCreds } = await useMultiFileAuthState('whatsapp_auth_info');
+    const { state, saveCreds } = await loadBaileysAuthState('whatsapp_auth_info');
     const { version } = await fetchLatestBaileysVersion();
 
     waSocket = makeWASocket({
@@ -45,7 +58,6 @@ async function startWhatsAppWeb() {
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
-        // Generate QR Data URL to send to frontend
         currentQR = await QRCode.toDataURL(qr);
       }
 
@@ -74,19 +86,22 @@ async function startWhatsAppWeb() {
       const textMessage = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
 
       if (textMessage) {
-        // Mock AI Response
-        const aiResponse = `(Automated AI Reply) Thanks for reaching out! We received your message: "${textMessage}". Our team will follow up soon!`;
+        const aiResult = await generateWhatsAppReply(textMessage);
+        const aiResponse = aiResult.live
+          ? aiResult.text
+          : `Thanks for reaching out! We received: "${textMessage}". ${aiResult.text}`;
 
-        // Update Dashboard Logs
-        interactionLogs.unshift({
-          customerName: "WhatsApp User (" + senderNumber + ")",
-          channel: "WhatsApp",
-          timestamp: new Date().toISOString(),
-          inboundMessage: textMessage,
-          aiResponse: aiResponse
-        });
+        await prisma.aiInteractionLog.create({
+          data: {
+            customerName: 'WhatsApp User (' + senderNumber + ')',
+            channel: 'WhatsApp',
+            inboundMessage: textMessage,
+            aiResponse,
+            provider: aiResult.provider,
+            model: aiResult.model
+          }
+        }).catch(err => console.error('Failed to persist AI interaction log:', err));
 
-        // Send actual reply via WhatsApp Web
         if (waSocket && connectionStatus === 'connected') {
           try {
             await waSocket.sendMessage(msg.key.remoteJid!, { text: aiResponse });
@@ -133,8 +148,37 @@ router.post('/web-disconnect', async (req, res) => {
   res.json({ success: true, message: "Logged out" });
 });
 
-router.get('/logs', (req, res) => {
-  res.json(interactionLogs);
+router.get('/logs', async (req, res) => {
+  try {
+    const logs = await prisma.aiInteractionLog.findMany({
+      orderBy: { timestamp: 'desc' },
+      take: 100
+    });
+    res.json(logs);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to load interaction logs' });
+  }
+});
+
+router.post('/test-reply', async (req, res) => {
+  try {
+    const { customerName = 'Test Customer', message, provider = 'auto', model, apiKey } = req.body;
+    if (!message) return res.status(400).json({ error: 'message is required' });
+    const aiResult = await generateWhatsAppReply(message, provider, model, apiKey);
+    const saved = await prisma.aiInteractionLog.create({
+      data: {
+        customerName,
+        channel: 'WhatsApp',
+        inboundMessage: message,
+        aiResponse: aiResult.text,
+        provider: aiResult.provider,
+        model: aiResult.model
+      }
+    });
+    res.status(201).json({ ...saved, live: aiResult.live, warning: aiResult.warning });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to generate AI reply' });
+  }
 });
 
 // Original Meta/Twilio Accounts DB Routes (kept for backward compatibility)
@@ -172,6 +216,110 @@ router.post('/accounts/:id/disconnect', async (req, res) => {
     res.json({ success: true, account });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Unified Outbound WhatsApp & SMS Dispatcher
+export async function sendUnifiedMessage(params: { to?: string; phone?: string; message: string; channel?: 'whatsapp' | 'sms' }) {
+  const rawRecipient = (params.to || params.phone || '').trim();
+  const cleanPhone = rawRecipient.replace(/[^0-9]/g, '');
+  const channel = params.channel || 'whatsapp';
+  const message = params.message || '';
+
+  // 1. Log in Prisma CommunicationLog
+  try {
+    const adminUser = await prisma.user.findFirst();
+    await prisma.communicationLog.create({
+      data: {
+        type: channel === 'sms' ? 'SMS' : 'WhatsApp',
+        direction: 'Outbound',
+        content: `[To: ${rawRecipient}] ${message}`,
+        createdById: adminUser ? adminUser.id : null
+      }
+    });
+  } catch (e) {
+    console.error('Failed to log communication:', e);
+  }
+
+  // 2. If Baileys WhatsApp Web is connected and channel is whatsapp, send live
+  if (channel === 'whatsapp' && waSocket && connectionStatus === 'connected' && cleanPhone) {
+    try {
+      await waSocket.sendMessage(`${cleanPhone}@s.whatsapp.net`, { text: message });
+      await prisma.aiInteractionLog.create({
+        data: {
+          customerName: `Outbound (${cleanPhone})`,
+          channel: 'WhatsApp',
+          inboundMessage: '(Outbound Dispatch)',
+          aiResponse: message,
+          provider: 'baileys-web',
+          model: 'whatsapp-web'
+        }
+      }).catch(() => null);
+      return {
+        success: true,
+        transport: 'baileys-web',
+        recipient: cleanPhone,
+        message: 'WhatsApp message sent live via connected WhatsApp Web session'
+      };
+    } catch (err) {
+      console.error('Baileys send failed, falling back:', err);
+    }
+  }
+
+  // 3. Try Twilio when explicitly requested via SMS or configured
+  if (rawRecipient && twilioConfig.configured) {
+    try {
+      const client = twilio(twilioConfig.accountSid, twilioConfig.authToken);
+      let formattedTo = rawRecipient.startsWith('+') ? rawRecipient : '+' + rawRecipient;
+      if (channel === 'whatsapp') formattedTo = 'whatsapp:' + formattedTo;
+      const fromNumber = channel === 'whatsapp' ? 'whatsapp:' + twilioConfig.whatsappFrom : twilioConfig.smsFrom;
+      const msg = await client.messages.create({ body: message, from: fromNumber, to: formattedTo });
+      await prisma.telephonyCallLog.create({
+        data: {
+          id: msg.sid,
+          callId: 'MSG-' + msg.sid.substring(0, 6),
+          contactName: 'Outbound Dispatch',
+          phoneNumber: formattedTo,
+          direction: 'Outbound',
+          durationSeconds: 0,
+          status: 'Sent',
+          agentName: 'Unified Messaging',
+          tagsJson: JSON.stringify([channel === 'whatsapp' ? 'WhatsApp' : 'SMS']),
+          hasRecording: false
+        }
+      }).catch(() => null);
+      return {
+        success: true,
+        transport: 'twilio',
+        sid: msg.sid,
+        status: msg.status,
+        recipient: cleanPhone,
+        whatsappUrl: `https://api.whatsapp.com/send?phone=${cleanPhone}&text=${encodeURIComponent(message)}`,
+        message: 'Message dispatched via Twilio and logged'
+      };
+    } catch (twilioErr) {
+      // Fall back to WhatsApp Web URL / logged scaffold
+    }
+  }
+
+  const whatsappUrl = `https://api.whatsapp.com/send?phone=${cleanPhone}&text=${encodeURIComponent(message)}`;
+  return {
+    success: true,
+    transport: 'web-link',
+    recipient: cleanPhone,
+    whatsappUrl,
+    message: 'Message logged in CRM communications with WhatsApp Web dispatch link'
+  };
+}
+
+router.post('/send', async (req, res) => {
+  try {
+    const { to, phone, message, channel } = req.body;
+    if (!message) return res.status(400).json({ success: false, error: 'Message content is required' });
+    const result = await sendUnifiedMessage({ to, phone, message, channel });
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Failed to dispatch message' });
   }
 });
 

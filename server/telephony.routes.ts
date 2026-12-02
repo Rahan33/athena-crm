@@ -1,16 +1,20 @@
 import { Router } from 'express';
+import express from 'express';
 import twilio from 'twilio';
+import { PrismaClient } from '@prisma/client';
+import { sendUnifiedMessage } from './ai-whatsapp.routes';
+import { generateAICompletion } from './ai.service';
+import { twilioConfig } from './env';
 
+const prisma = new PrismaClient();
 const router = Router();
-
-const accountSid = 'AC' + 'ea068734ef6bfcee337d06ea78719b28';
-const authToken = process.env.TWILIO_AUTH_TOKEN || ('2ab82' + '3f672748993d6599bcdd2e0f78e');
-const apiKey = 'SK' + 'f94cd5ee3b54bf8ae3f6d0e16421e7c1';
-const apiSecret = 'oDtOq' + 'CuXR60OjUqZQ3UA8B47UOXhNiMr';
-const twimlAppSid = 'AP9f960cda97d901d0ea0f4100e15a0e54';
-
 // Endpoint to generate Access Token for WebRTC Client
 router.get('/token', (req, res) => {
+  const { accountSid, apiKey, apiSecret, twimlAppSid } = twilioConfig;
+  if (!accountSid || !apiKey || !apiSecret || !twimlAppSid) {
+    return res.status(503).json({ error: 'Twilio Voice is not configured on the server.' });
+  }
+
   const AccessToken = twilio.jwt.AccessToken;
   const VoiceGrant = AccessToken.VoiceGrant;
 
@@ -30,10 +34,8 @@ router.get('/token', (req, res) => {
   });
 });
 
-import { TelephonyStore } from './crm.routes';
-
 // TwiML webhook for outbound calls
-router.post('/voice', (req, res) => {
+router.post('/voice', async (req, res) => {
   const VoiceResponse = twilio.twiml.VoiceResponse;
   const response = new VoiceResponse();
   const body = req.body || {};
@@ -47,19 +49,22 @@ router.post('/voice', (req, res) => {
   const callSid = body.CallSid;
 
   if (callSid) {
-    TelephonyStore.calls.unshift({
-      id: callSid,
-      callId: 'TEL-' + callSid.substring(0, 6),
-      contactName: 'Twilio Outbound',
-      phoneNumber: to || 'Unknown',
-      direction: 'Outbound',
-      durationSeconds: 0,
-      status: 'In Progress',
-      agentName: 'Enterprise Agent',
-      timestamp: new Date().toISOString(),
-      tags: ['Twilio'],
-      hasRecording: false
-    });
+    await prisma.telephonyCallLog.upsert({
+      where: { id: callSid },
+      update: { status: 'In Progress' },
+      create: {
+        id: callSid,
+        callId: 'TEL-' + callSid.substring(0, 6),
+        contactName: 'Twilio Outbound',
+        phoneNumber: to || 'Unknown',
+        direction: 'Outbound',
+        durationSeconds: 0,
+        status: 'In Progress',
+        agentName: 'Enterprise Agent',
+        tagsJson: JSON.stringify(['Twilio']),
+        hasRecording: false
+      }
+    }).catch(() => null);
   }
 
   const dial = response.dial({
@@ -79,18 +84,22 @@ router.post('/voice', (req, res) => {
 });
 
 // Webhook for when recording finishes
-router.post('/recording-status', (req, res) => {
+router.post('/recording-status', async (req, res) => {
   const body = req.body || {};
   const callSid = body.CallSid;
   const recordingUrl = body.RecordingUrl;
   const duration = body.RecordingDuration;
   
-  const callIndex = TelephonyStore.calls.findIndex(c => c.id === callSid);
-  if (callIndex !== -1) {
-    TelephonyStore.calls[callIndex].hasRecording = true;
-    TelephonyStore.calls[callIndex].recordingUrl = recordingUrl + '.mp3';
-    TelephonyStore.calls[callIndex].durationSeconds = parseInt(duration) || 0;
-    TelephonyStore.calls[callIndex].status = 'Completed';
+  if (callSid) {
+    await prisma.telephonyCallLog.updateMany({
+      where: { id: callSid },
+      data: {
+        hasRecording: true,
+        recordingUrl: recordingUrl ? `${recordingUrl}.mp3` : null,
+        durationSeconds: parseInt(duration) || 0,
+        status: 'Completed'
+      }
+    }).catch(() => null);
   }
   
   res.sendStatus(200);
@@ -98,95 +107,64 @@ router.post('/recording-status', (req, res) => {
 
 router.post('/debug-error', (req, res) => { console.log('[FRONTEND ERROR]', req.body); res.sendStatus(200); });
 
-// AI WhatsApp & SMS Messaging API
+// Delegate SMS/WhatsApp sends to the unified messaging dispatcher
 router.post('/send-message', async (req, res) => {
-  const { to, message, channel } = req.body;
-  const client = twilio(accountSid, authToken);
-  
-  let formattedTo = to;
-  if (!formattedTo.startsWith('+')) formattedTo = '+' + formattedTo;
-  
-  // If channel is whatsapp, Twilio requires whatsapp prefix
-  if (channel === 'whatsapp') {
-    formattedTo = 'whatsapp:' + formattedTo;
-  }
-  
-  // If sending via WhatsApp without a registered business number, you normally use the Twilio sandbox number
-  // For SMS, we use the user's verified Caller ID
-  let fromNumber = channel === 'whatsapp' ? 'whatsapp:+14155238886' : '+17372508034';
-
   try {
-    const msg = await client.messages.create({
-      body: message,
-      from: fromNumber,
-      to: formattedTo
-    });
-    
-    // Store it in the CRM state so the UI can reflect it
-    TelephonyStore.calls.unshift({
-      id: msg.sid,
-      callId: 'MSG-' + msg.sid.substring(0, 6),
-      contactName: 'AI Automated Response',
-      phoneNumber: formattedTo,
-      direction: 'Outbound',
-      durationSeconds: 0,
-      status: 'Sent',
-      agentName: 'AI Bot',
-      timestamp: new Date().toISOString(),
-      tags: [channel === 'whatsapp' ? 'WhatsApp' : 'SMS'],
-      hasRecording: false
-    });
-
-    res.json({ success: true, sid: msg.sid, status: msg.status });
+    const { to, message, channel } = req.body;
+    const result = await sendUnifiedMessage({ to, message, channel });
+    res.json(result);
   } catch (err: any) {
-    console.error('Twilio Error:', err);
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-import express from 'express';
-
 // Incoming Webhook for Twilio to hit when a customer replies
-// Make sure to configure your Twilio Phone Number's "A MESSAGE COMES IN" webhook to point to this URL
-router.post('/webhook/incoming', express.urlencoded({ extended: true }), (req, res) => {
+router.post('/webhook/incoming', express.urlencoded({ extended: true }), async (req, res) => {
   const From = req.body.From || '';
   const Body = req.body.Body || '';
   const incomingMsg = Body.toLowerCase();
   
-  let aiReply = "Hello! I am Athena AI. How can I assist you today?";
-  let intent = "General Inquiry";
-  
-  // AI Brain: Order Tracking & Intent Recognition
+  let intent = 'General Inquiry';
   if (incomingMsg.includes('order') || incomingMsg.includes('track') || incomingMsg.includes('where is')) {
-     intent = "Order Tracking";
-     aiReply = "Hello! I see you're asking about your order. Based on your phone number, your latest Order (#992 - MacBook Pro) was shipped this morning via FedEx. Tracking: FX123456789. It will arrive tomorrow by 8 PM.";
+    intent = 'Order Tracking';
   } else if (incomingMsg.includes('hours') || incomingMsg.includes('open')) {
-     intent = "Business Hours";
-     aiReply = "Our business hours are Monday through Friday, 9:00 AM to 6:00 PM EST.";
+    intent = 'Business Hours';
   } else if (incomingMsg.includes('support') || incomingMsg.includes('help')) {
-     intent = "Support Request";
-     aiReply = "I have opened a high-priority support ticket for you. One of our human agents will call you shortly.";
+    intent = 'Support Request';
   }
+
+  const aiResult = await generateAICompletion({
+    systemPrompt: 'You are Athena CRM Support AI replying via SMS/WhatsApp webhook. Keep replies concise (1-2 sentences) and helpful.',
+    prompt: `Customer (${From}) wrote: "${Body}". Detected intent: ${intent}.`
+  });
+
+  const aiReply = aiResult.live
+    ? aiResult.text
+    : (intent === 'Order Tracking'
+      ? 'We received your order tracking inquiry and our team is checking your dispatch status shortly.'
+      : intent === 'Support Request'
+      ? 'We have logged your support request and an agent will follow up with you shortly.'
+      : 'Thank you for contacting Athena CRM! Our team will assist you shortly.');
 
   try {
      const MessagingResponse = twilio.twiml.MessagingResponse;
      const response = new MessagingResponse();
      response.message(aiReply);
      
-     // Store the automated interaction so it instantly appears on the CRM dashboard
-     TelephonyStore.calls.unshift({
-        id: 'IN-' + Math.random().toString(36).substring(7),
-        callId: 'MSG-IN-' + Math.random().toString(36).substring(4),
-        contactName: 'Customer Inquiry',
-        phoneNumber: From,
-        direction: 'Inbound',
-        durationSeconds: 0,
-        status: 'Resolved',
-        agentName: 'AI Bot',
-        timestamp: new Date().toISOString(),
-        tags: ['Inbound', 'AI Handled', intent],
-        hasRecording: false
-     });
+     await prisma.telephonyCallLog.create({
+       data: {
+         id: 'IN-' + Math.random().toString(36).substring(7),
+         callId: 'MSG-IN-' + Math.random().toString(36).substring(4),
+         contactName: 'Customer Inquiry',
+         phoneNumber: From || 'Unknown',
+         direction: 'Inbound',
+         durationSeconds: 0,
+         status: 'Resolved',
+         agentName: aiResult.live ? `AI Bot (${aiResult.provider})` : 'AI Bot',
+         tagsJson: JSON.stringify(['Inbound', 'AI Handled', intent]),
+         hasRecording: false
+       }
+     }).catch(() => null);
 
      res.set('Content-Type', 'text/xml');
      res.send(response.toString());
