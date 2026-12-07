@@ -978,7 +978,7 @@ export default function Payroll() {
                           +₹{rmb.toLocaleString('en-IN')}
                         </td>
                         <td className="px-5 py-3.5 font-extrabold text-emerald-600 font-mono text-sm">
-                          ₹{p.netSalary.toLocaleString('en-IN')}
+                          {p.salaryMasked ? 'Confidential' : `₹${(p.netSalary ?? 0).toLocaleString('en-IN')}`}
                         </td>
                         <td className="px-5 py-3.5">
                           <span
@@ -2175,7 +2175,7 @@ export default function Payroll() {
                 <div>
                   <span className="text-xs font-bold text-emerald-800 uppercase tracking-wider">Net Salary Take-Home</span>
                   <div className="text-2xl font-extrabold text-emerald-700 font-mono">
-                    ₹{selectedPayslip.netSalary.toLocaleString('en-IN')}
+                    {selectedPayslip.salaryMasked ? 'Confidential' : `₹${(selectedPayslip.netSalary ?? 0).toLocaleString('en-IN')}`}
                   </div>
                   <div className="text-[11px] text-emerald-600 italic mt-0.5">
                     ({selectedPayslip.netSalaryWords || 'Rupees Only'})

@@ -1,28 +1,53 @@
-import express from 'express';
-import { PrismaClient } from '@prisma/client';
+import express, { Request, Response } from 'express';
+import { prisma } from './db';
 import { expenseClaims } from './erp.routes';
 import { registerPersistedStore } from './state-store';
+import { AuthenticatedUser } from './security.middleware';
+import bcrypt from 'bcryptjs';
+import {
+  applyFieldMasking,
+  assertSeparationOfDuties,
+  checkUserAccessChange,
+  filterRecordsByScope,
+  isPlatformAdmin,
+  normalizeRole,
+  PRIVILEGED_ROLES,
+  ROLES
+} from './rbac';
+import { invalidateUserCache } from './security.middleware';
+import { createApprovalWorkflow } from './approvals.routes';
 
 const router = express.Router();
-const prisma = new PrismaClient();
 
 // =======================
 // UNIFIED EMPLOYEE DATABASE (HEM + HR MASTER)
 // =======================
 
-router.get('/employees', async (req, res) => {
+router.get('/employees', async (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   try {
     const users = await prisma.user.findMany({
       include: { employeeDetail: true, leaveBalances: true }
     });
-    res.json(users);
+    const scoped = filterRecordsByScope(users as any[], req.user, 'HR', {
+      ownerKeys: ['id', 'managerId']
+    });
+    const masked = applyFieldMasking(req.user?.role, scoped);
+    res.json(masked);
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch employees' });
   }
 });
 
-router.post('/employees', async (req, res) => {
+router.post('/employees', async (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   try {
+    // New hires get a regular role; privileged roles can only be granted by a Super Admin.
+    const requestedRole = normalizeRole(req.body?.role || 'Employee');
+    if (!(ROLES as readonly string[]).includes(requestedRole)) {
+      return res.status(400).json({ error: 'Unknown role' });
+    }
+    if (PRIVILEGED_ROLES.includes(requestedRole) && normalizeRole(req.user?.role) !== 'Super Admin') {
+      return res.status(403).json({ error: `Only a Super Admin can create a ${requestedRole} account.` });
+    }
     const {
       name, email, department, role = 'Employee', baseSalary = 60000,
       emergencyContact, skills, empCode, phone, designation, joiningDate,
@@ -36,8 +61,8 @@ router.post('/employees', async (req, res) => {
         name,
         email: email || `${username}@enterprise.local`,
         username,
-        password: 'ChangeMe123!',
-        role,
+        password: await bcrypt.hash('ChangeMe123!', 10), // default first password, stored hashed
+        role: requestedRole,
         department: department || 'Engineering',
         status: 'APPROVED',
         employeeDetail: {
@@ -84,9 +109,24 @@ router.post('/employees', async (req, res) => {
   }
 });
 
-router.put('/employees/:id', async (req, res) => {
+router.put('/employees/:id', async (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   try {
-    const userId = req.params.id;
+    const userId = String(req.params.id);
+    // Same guard as the admin console: no self-promotion, privileged roles only via Super Admin.
+    const existingUser = await prisma.user.findUnique({ where: { id: userId } });
+    if (!existingUser) return res.status(404).json({ error: 'Employee not found' });
+    if (req.body?.role !== undefined && req.body.role !== existingUser.role) {
+      if (!(ROLES as readonly string[]).includes(normalizeRole(req.body.role))) {
+        return res.status(400).json({ error: 'Unknown role' });
+      }
+      const guard = checkUserAccessChange(
+        { id: req.user!.id, role: req.user!.role, tenantId: req.user!.tenantId },
+        { id: existingUser.id, role: existingUser.role, tenantId: existingUser.tenantId },
+        { role: req.body.role, touchesAccess: true },
+        await isPlatformAdmin(req.user)
+      );
+      if (!guard.allowed) return res.status(403).json({ error: 'Forbidden', message: guard.reason });
+    }
     const {
       name, email, department, role, status,
       empCode, phone, designation, joiningDate, dob, gender, bloodGroup,
@@ -100,10 +140,11 @@ router.put('/employees/:id', async (req, res) => {
         ...(name ? { name } : {}),
         ...(email ? { email } : {}),
         ...(department ? { department } : {}),
-        ...(role ? { role } : {})
+        ...(role ? { role: normalizeRole(role) } : {})
       },
       include: { employeeDetail: true, leaveBalances: true }
     });
+    if (role) invalidateUserCache(userId);
     const detailPatch: any = {};
     if (empCode !== undefined) detailPatch.empCode = empCode;
     if (phone !== undefined) detailPatch.phone = phone;
@@ -368,18 +409,19 @@ let accountsJVs: any[] = [];
 // PAYROLL ENDPOINTS
 // ==========================================
 
-// Get all payslips
-router.get('/payroll', async (req, res) => {
+// Get all payslips (scoped + masked for non-HR/Finance)
+router.get('/payroll', async (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   try {
     if (detailedPayslips.length > 0) {
-      return res.json(detailedPayslips);
+      const scoped = filterRecordsByScope(detailedPayslips, req.user, 'HR', { ownerKeys: ['userId', 'employeeId'] });
+      return res.json(applyFieldMasking(req.user?.role, scoped));
     }
-    // Fallback check to database
     const records = await prisma.payrollRecord.findMany({
-      include: { user: { select: { name: true, role: true } } },
+      include: { user: { select: { name: true, role: true, department: true } } },
       orderBy: { createdAt: 'desc' }
     });
-    res.json(records);
+    const scoped = filterRecordsByScope(records as any[], req.user, 'HR', { ownerKeys: ['userId'] });
+    res.json(applyFieldMasking(req.user?.role, scoped));
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch payroll records' });
   }
@@ -457,6 +499,7 @@ router.post('/payroll/generate', async (req, res) => {
       netSalary,
       netSalaryWords: numberToWordsINR(netSalary),
       status: 'Finalized',
+      createdById: (req as Request & { user?: AuthenticatedUser }).user?.id || userId || 'system',
       distributionStatus: 'Pending',
       distributedAt: null,
       digitalSignature: `SHA256:ATHENA_${recordId}_VERIFIED`,
@@ -562,6 +605,7 @@ router.post('/payroll/simulate-payrun', async (req, res) => {
       netSalary,
       netSalaryWords: numberToWordsINR(netSalary),
       status: 'Finalized',
+      createdById: (req as Request & { user?: AuthenticatedUser }).user?.id || 'system',
       distributionStatus: 'Pending',
       distributedAt: null,
       digitalSignature: `SHA256:ATHENA_${recordId}_VERIFIED`,
@@ -572,10 +616,13 @@ router.post('/payroll/simulate-payrun', async (req, res) => {
   res.json({ message: 'Pay run simulated for September 2026', payslips: detailedPayslips });
 });
 
-// Distribute individual payslip
-router.put('/payroll/:id/distribute', (req, res) => {
+// Distribute individual payslip (Separation of Duties: creator cannot approve/distribute own payrun)
+router.put('/payroll/:id/distribute', (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   const payslip = detailedPayslips.find(p => p.id === req.params.id);
   if (!payslip) return res.status(404).json({ error: 'Payslip not found' });
+
+  const sod = assertSeparationOfDuties(payslip.createdById, req.user?.id);
+  if (!sod.allowed) return res.status(403).json({ error: sod.reason });
 
   payslip.distributionStatus = 'Distributed via Email & ESS';
   payslip.distributedAt = new Date().toISOString();
@@ -3519,7 +3566,8 @@ router.get('/policies', (req, res) => {
 });
 
 // Get single policy with audit trail
-router.get('/policies/:id', (req, res) => {
+router.get('/policies/:id', (req, res, next) => {
+  if (req.params.id === 'rules') return next(); // handled by GET /policies/rules below
   const policy = policies.find(p => p.id === req.params.id);
   if (!policy) return res.status(404).json({ error: 'Policy not found' });
   res.json(policy);
@@ -3620,7 +3668,8 @@ router.post('/policies/:id/remind', (req, res) => {
 });
 
 // Delete policy
-router.put('/policies/:id', (req, res) => {
+router.put('/policies/:id', (req, res, next) => {
+  if (req.params.id === 'rules') return next(); // handled by PUT /policies/rules below
   const index = policies.findIndex(p => p.id === req.params.id);
   if (index === -1) return res.status(404).json({ error: 'Policy not found' });
   policies[index] = { ...policies[index], ...req.body, updatedAt: new Date().toISOString() };
@@ -3775,22 +3824,28 @@ router.post('/leaves/types', (req, res) => {
   res.status(201).json(newType);
 });
 
-// Get leave applications
-router.get('/leaves/requests', (req, res) => {
-  res.json(leaveRequests);
+// Get leave applications (row-scoped)
+router.get('/leaves/requests', (req: Request & { user?: AuthenticatedUser }, res: Response) => {
+  res.json(filterRecordsByScope(leaveRequests, req.user, 'HR', { ownerKeys: ['userId', 'employeeId'] }));
 });
 
-// Apply for leave
-router.post('/leaves/requests', (req, res) => {
+// Apply for leave (triggers unified ApprovalRequest chain: Manager -> HR)
+router.post('/leaves/requests', async (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   const { employeeName, employeeId, department, leaveTypeId, leaveTypeCode, startDate, endDate, daysCount, isHalfDay, halfDayType, reason, attachmentUrl } = req.body;
   
   const leaveDef = customLeaveTypes.find(t => t.id === leaveTypeId || t.code === leaveTypeCode) || customLeaveTypes[0];
+  const reqId = `LR-${Date.now().toString().slice(-5)}`;
+  const requesterId = req.user?.id || employeeId || 'EMP-1001';
+  const requesterName = employeeName || req.user?.name || 'Employee';
 
   const newRequest = {
-    id: `LR-${Date.now().toString().slice(-5)}`,
-    employeeName: employeeName || 'Employee',
-    employeeId: employeeId || 'EMP-1001',
-    department: department || 'Engineering',
+    id: reqId,
+    userId: requesterId,
+    employeeName: requesterName,
+    employeeId: employeeId || requesterId,
+    department: department || req.user?.department || 'Engineering',
+    tenantId: req.user?.tenantId,
+    branchId: req.user?.branchId,
     leaveTypeId: leaveDef.id,
     leaveTypeName: leaveDef.name,
     leaveTypeCode: leaveDef.code,
@@ -3801,7 +3856,7 @@ router.post('/leaves/requests', (req, res) => {
     halfDayType: halfDayType || 'First Half',
     reason: reason || 'Personal matters',
     attachmentUrl: attachmentUrl || null,
-    status: 'Pending Manager Approval', // Pending Manager Approval, Approved, Rejected, Cancelled
+    status: 'Pending Manager Approval',
     appliedAt: new Date().toISOString(),
     reviewedBy: null,
     reviewedAt: null,
@@ -3809,17 +3864,33 @@ router.post('/leaves/requests', (req, res) => {
   };
 
   leaveRequests.unshift(newRequest);
+  const workflow = await createApprovalWorkflow({
+    entityType: 'Leave',
+    entityId: reqId,
+    title: `${leaveDef.name} (${newRequest.daysCount}d) — ${requesterName}`,
+    summary: reason || 'Leave request',
+    requesterId,
+    requesterName,
+    department: newRequest.department,
+    branchId: req.user?.branchId,
+    tenantId: req.user?.tenantId
+  }).catch(() => null);
+
+  (newRequest as any).approvalRequestId = workflow?.id || null;
   res.status(201).json(newRequest);
 });
 
-// Approve or Reject leave request
-router.put('/leaves/requests/:id/status', (req, res) => {
+// Approve or Reject leave request (Separation of Duties enforced)
+router.put('/leaves/requests/:id/status', (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   const request = leaveRequests.find(r => r.id === req.params.id);
   if (!request) return res.status(404).json({ error: 'Leave request not found' });
 
+  const sod = assertSeparationOfDuties(request.userId || request.employeeId, req.user?.id);
+  if (!sod.allowed) return res.status(403).json({ error: sod.reason });
+
   const { status, reviewerNotes, reviewedBy } = req.body;
-  request.status = status; // Approved, Rejected
-  request.reviewedBy = reviewedBy || 'Reporting Manager';
+  request.status = status;
+  request.reviewedBy = reviewedBy || req.user?.name || 'Reporting Manager';
   request.reviewedAt = new Date().toISOString();
   request.reviewerNotes = reviewerNotes || '';
 
@@ -4277,12 +4348,12 @@ router.put('/overtime/policy', (req, res) => {
 });
 
 // Get OT claims
-router.get('/overtime/claims', (req, res) => {
-  res.json(overtimeClaims);
+router.get('/overtime/claims', (req: Request & { user?: AuthenticatedUser }, res: Response) => {
+  res.json(filterRecordsByScope(overtimeClaims, req.user, 'HR', { ownerKeys: ['userId', 'employeeId'] }));
 });
 
-// Submit OT claim
-router.post('/overtime/claims', (req, res) => {
+// Submit OT claim (triggers unified ApprovalRequest chain: Manager -> HR)
+router.post('/overtime/claims', async (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   const { employeeId, employeeName, department, date, hoursClaimed, dayType, projectTask, reason, preferredSettlement } = req.body;
 
   const multiplier = 
@@ -4290,36 +4361,59 @@ router.post('/overtime/claims', (req, res) => {
     dayType === 'Weekend' ? overtimePolicy.weekendWorkMultiplier :
     overtimePolicy.standardWorkdayMultiplier;
 
+  const claimId = `OT-${Date.now().toString().slice(-5)}`;
+  const requesterId = req.user?.id || employeeId || 'EMP-1001';
+  const requesterName = employeeName || req.user?.name || 'Employee Name';
+
   const newClaim = {
-    id: `OT-${Date.now().toString().slice(-5)}`,
-    employeeId: employeeId || 'EMP-1001',
-    employeeName: employeeName || 'Employee Name',
-    department: department || 'Engineering',
+    id: claimId,
+    userId: requesterId,
+    employeeId: employeeId || requesterId,
+    employeeName: requesterName,
+    department: department || req.user?.department || 'Engineering',
+    tenantId: req.user?.tenantId,
+    branchId: req.user?.branchId,
     date: date || new Date().toISOString().split('T')[0],
     hoursClaimed: Number(hoursClaimed) || 2.5,
-    dayType: dayType || 'Standard Workday', // Standard Workday, Weekend, Public Holiday
+    dayType: dayType || 'Standard Workday',
     rateMultiplier: multiplier,
     projectTask: projectTask || 'Release Deployment & Critical Hotfix',
     reason: reason || 'Scheduled system maintenance window and client go-live.',
-    preferredSettlement: preferredSettlement || 'Payroll Cash Payout', // Payroll Cash Payout, Comp-Off Credit
-    status: 'Pending Manager Approval', // Pending Manager Approval, Approved, Rejected
+    preferredSettlement: preferredSettlement || 'Payroll Cash Payout',
+    status: 'Pending Manager Approval',
     submittedAt: new Date().toISOString(),
     reviewedBy: null,
     reviewedAt: null
   };
 
   overtimeClaims.unshift(newClaim);
+  const workflow = await createApprovalWorkflow({
+    entityType: 'Overtime',
+    entityId: claimId,
+    title: `Overtime Claim (${newClaim.hoursClaimed}h) — ${requesterName}`,
+    summary: reason || projectTask || 'Overtime claim',
+    requesterId,
+    requesterName,
+    department: newClaim.department,
+    branchId: req.user?.branchId,
+    tenantId: req.user?.tenantId
+  }).catch(() => null);
+
+  (newClaim as any).approvalRequestId = workflow?.id || null;
   res.status(201).json(newClaim);
 });
 
-// Approve/Reject OT claim
-router.put('/overtime/claims/:id/status', (req, res) => {
+// Approve/Reject OT claim (Separation of Duties enforced)
+router.put('/overtime/claims/:id/status', (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   const claim = overtimeClaims.find(c => c.id === req.params.id);
   if (!claim) return res.status(404).json({ error: 'Overtime claim not found' });
 
+  const sod = assertSeparationOfDuties(claim.userId || claim.employeeId, req.user?.id);
+  if (!sod.allowed) return res.status(403).json({ error: sod.reason });
+
   const { status, reviewedBy, notes } = req.body;
   claim.status = status;
-  claim.reviewedBy = reviewedBy || 'Department Manager';
+  claim.reviewedBy = reviewedBy || req.user?.name || 'Department Manager';
   claim.reviewedAt = new Date().toISOString();
   claim.notes = notes || '';
 

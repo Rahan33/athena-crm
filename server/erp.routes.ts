@@ -1,9 +1,22 @@
-import express from 'express';
-import { PrismaClient } from '@prisma/client';
+import express, { Request, Response } from 'express';
+import { prisma } from './db';
 import { registerPersistedStore } from './state-store';
+import { AuthenticatedUser, requireModulePermission } from './security.middleware';
+import { assertSeparationOfDuties, filterRecordsByScope } from './rbac';
+import { createApprovalWorkflow } from './approvals.routes';
 
 const router = express.Router();
-const prisma = new PrismaClient();
+
+// Enforce Phase 0 Permissions Matrix per ERP sub-domain
+router.use((req: Request & { user?: AuthenticatedUser }, res: Response, next) => {
+  if (req.path.startsWith('/admin')) {
+    return requireModulePermission('Admin')(req, res, next);
+  }
+  if (/^\/(invoices|financials|accounting|banking|payouts)/i.test(req.path)) {
+    return requireModulePermission('Finance')(req, res, next);
+  }
+  return requireModulePermission('ERP')(req, res, next);
+});
 
 // =======================
 // INVENTORY & PROCUREMENT
@@ -373,8 +386,8 @@ router.put('/expenses/approval-policy', (req, res) => {
 // C. EXPENSE CLAIMS (MULTIPLE CLAIM FORMS SUPPORT)
 // ----------------------------------------------------
 
-router.get('/expenses/claims', (req, res) => {
-  res.json(expenseClaims);
+router.get('/expenses/claims', (req: Request & { user?: AuthenticatedUser }, res: Response) => {
+  res.json(filterRecordsByScope(expenseClaims, req.user, 'ERP', { ownerKeys: ['userId', 'employeeId'] }));
 });
 
 router.get('/expenses/claims/:id', (req, res) => {
@@ -383,7 +396,7 @@ router.get('/expenses/claims/:id', (req, res) => {
   res.json(claim);
 });
 
-router.post('/expenses/claims', (req, res) => {
+router.post('/expenses/claims', async (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   const {
     formType = 'General', // 'General', 'TravelTour', 'Mileage', 'ClientEntertainment'
     employeeId = 'EMP-101',
@@ -433,12 +446,17 @@ router.post('/expenses/claims', (req, res) => {
   }
 
   const claimId = `EXP-${Date.now().toString().slice(-6)}`;
+  const requesterId = req.user?.id || employeeId;
+  const requesterName = employeeName || req.user?.name || 'Employee';
   const newClaim = {
     id: claimId,
+    userId: requesterId,
+    tenantId: req.user?.tenantId,
+    branchId: req.user?.branchId,
     formType,
-    employeeId,
-    employeeName,
-    department,
+    employeeId: employeeId || requesterId,
+    employeeName: requesterName,
+    department: department || req.user?.department || 'Technology & Engineering',
     title: title || `${formType} Expense Claim`,
     claimHead,
     claimHeadCode,
@@ -460,28 +478,45 @@ router.post('/expenses/claims', (req, res) => {
     approvalHistory: [
       {
         tier: 'Submission',
-        approverName: employeeName,
+        approverName: requesterName,
         action: 'Claim Submitted',
         timestamp: new Date().toISOString(),
         comments: 'Submitted with attached receipts'
       }
     ],
-    status: initialStatus, // 'Pending L1 Review', 'Pending L2 Review', 'Pending L3 Review', 'Approved / Payment Ready', 'Batched for Payment', 'Paid / Settled', 'Rejected'
+    status: initialStatus,
     paymentStatus: 'Unpaid',
     paymentDetails: null,
     createdAt: new Date().toISOString()
   };
 
   expenseClaims.unshift(newClaim);
+  const workflow = await createApprovalWorkflow({
+    entityType: 'Expense',
+    entityId: claimId,
+    title: newClaim.title,
+    summary: `${newClaim.merchant} (${newClaim.claimHead})`,
+    amount: netPayable,
+    requesterId,
+    requesterName,
+    department: newClaim.department,
+    branchId: req.user?.branchId,
+    tenantId: req.user?.tenantId
+  }).catch(() => null);
+
+  (newClaim as any).approvalRequestId = workflow?.id || null;
   res.status(201).json(newClaim);
 });
 
-// Update Approval Status / Advance Tier
-router.put('/expenses/claims/:id/status', (req, res) => {
+// Update Approval Status / Advance Tier (Separation of Duties enforced)
+router.put('/expenses/claims/:id/status', (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   const claim = expenseClaims.find(c => c.id === req.params.id);
   if (!claim) return res.status(404).json({ error: 'Claim not found' });
 
-  const { action, comments, approverName = 'Approving Authority' } = req.body; // 'Approve', 'Reject', 'Return'
+  const sod = assertSeparationOfDuties(claim.userId || claim.employeeId, req.user?.id);
+  if (!sod.allowed) return res.status(403).json({ error: sod.reason });
+
+  const { action, comments, approverName = req.user?.name || 'Approving Authority' } = req.body;
 
   if (action === 'Reject') {
     claim.status = 'Rejected';
@@ -1062,10 +1097,12 @@ let enterpriseBankCapital: BankCapitalRecord[] = [];
 let recurringBillingProfiles: any[] = [];
 
 
-// GET Invoices
-router.get('/invoices', (req, res) => {
+// GET Invoices (row-scoped)
+router.get('/invoices', (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   const { status, customer } = req.query;
-  let list = [...enterpriseInvoices];
+  let list = filterRecordsByScope([...enterpriseInvoices] as any[], req.user, 'Finance', {
+    ownerKeys: ['createdById', 'customerId', 'userId']
+  });
   if (status && status !== 'All') {
     list = list.filter(i => i.status.toLowerCase() === (status as string).toLowerCase());
   }
@@ -1097,7 +1134,7 @@ router.get('/invoices-summary', (req, res) => {
 });
 
 // POST Create Invoice
-router.post('/invoices', async (req, res) => {
+router.post('/invoices', async (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   try {
     const {
       invoiceType = 'Tax Invoice',
@@ -1231,7 +1268,26 @@ router.post('/invoices', async (req, res) => {
       console.error('Auto-sync customer error:', custErr);
     }
 
-    enterpriseInvoices.unshift(newInvoice);
+    enterpriseInvoices.unshift({
+      ...newInvoice,
+      createdById: req.user?.id,
+      tenantId: req.user?.tenantId,
+      department: req.user?.department
+    } as any);
+    if (req.user?.id) {
+      await createApprovalWorkflow({
+        entityType: 'Invoice',
+        entityId: newInvoice.id,
+        title: `Invoice ${newInvoice.invoiceNumber} — ${customerName}`,
+        summary: `Amount: ${currency} ${totalAmount}`,
+        amount: totalAmount,
+        requesterId: req.user.id,
+        requesterName: req.user.name,
+        department: req.user.department,
+        branchId: req.user.branchId,
+        tenantId: req.user.tenantId
+      }).catch(() => null);
+    }
     res.status(201).json(newInvoice);
   } catch (err) {
     console.error('Create invoice error:', err);
@@ -1272,6 +1328,18 @@ router.delete('/invoices/:id', (req, res) => {
     return res.status(404).json({ error: 'Invoice not found' });
   }
   res.json({ message: 'Invoice deleted successfully', deletedId: id });
+});
+
+// Approve Invoice (Separation of Duties: creator cannot approve own invoice)
+router.post('/invoices/:id/approve', (req: Request & { user?: AuthenticatedUser }, res: Response) => {
+  const inv: any = enterpriseInvoices.find(i => i.id === req.params.id);
+  if (!inv) return res.status(404).json({ error: 'Invoice not found' });
+  const sod = assertSeparationOfDuties(inv.createdById, req.user?.id);
+  if (!sod.allowed) return res.status(403).json({ error: sod.reason });
+  inv.approvedById = req.user?.id;
+  inv.approvedByName = req.user?.name;
+  inv.status = 'Approved';
+  res.json({ message: 'Invoice approved', invoice: inv });
 });
 
 // POST Record Payment against Invoice
@@ -2423,7 +2491,7 @@ router.get('/accounting/quotations', (req, res) => {
   res.json(enterpriseQuotations);
 });
 
-router.post('/accounting/quotations', async (req, res) => {
+router.post('/accounting/quotations', async (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   try {
     const {
       customerName,
@@ -2509,7 +2577,26 @@ router.post('/accounting/quotations', async (req, res) => {
       createdAt: new Date().toISOString()
     };
 
-    enterpriseQuotations.unshift(newQuotation);
+    enterpriseQuotations.unshift({
+      ...newQuotation,
+      createdById: req.user?.id,
+      tenantId: req.user?.tenantId,
+      department: req.user?.department
+    } as any);
+    if (req.user?.id) {
+      await createApprovalWorkflow({
+        entityType: 'Quote',
+        entityId: newQuotation.id,
+        title: `Quotation ${newQuotation.quotationNumber} — ${customerName || 'Client'}`,
+        summary: `Total: INR ${totalAmount}`,
+        amount: totalAmount,
+        requesterId: req.user.id,
+        requesterName: req.user.name,
+        department: req.user.department,
+        branchId: req.user.branchId,
+        tenantId: req.user.tenantId
+      }).catch(() => null);
+    }
     res.status(201).json(newQuotation);
   } catch (err) {
     console.error('Create quotation error:', err);

@@ -16,11 +16,14 @@ services:
       - NODE_ENV=production
       - PORT=4000
       - HOST=0.0.0.0
-      - DATABASE_URL=file:./dev.db
+      # Same volume as before: it already holds dev.db, now mounted at /app/server/data
+      - DATABASE_URL=file:/app/server/data/dev.db
+      # Local demo stack: keep the demo logins. Set to false for a real deployment.
+      - SEED_DEMO_USERS=true
       - REDIS_URL=redis://redis:6379
       - CORS_ORIGIN=http://localhost,http://localhost:80,http://localhost:5173
     volumes:
-      - backend-data:/app/server/prisma
+      - backend-data:/app/server/data
       - backend-uploads:/app/server/uploads
     depends_on:
       redis:

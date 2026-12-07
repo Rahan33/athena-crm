@@ -113,8 +113,14 @@ function ProtectedRoute({ children, adminOnly = false }: { children: React.React
   }
   
   const user = JSON.parse(userStr);
-  
-  if (adminOnly && user.role !== 'Admin') {
+  const role = user.role || 'Employee';
+
+  if (role === 'Customer' || role === 'Customer/External' || role === 'CompanyAdmin' || role === 'CompanyMember') {
+    return <Navigate to="/client-portal" replace />;
+  }
+
+  // Admin-only screens (the server enforces the real permission check)
+  if (adminOnly && !['Super Admin', 'Admin', 'Module Admin'].includes(role)) {
     return <Navigate to="/" />;
   }
 
@@ -194,7 +200,7 @@ function App() {
           
           <Route path="meetings" element={<Meetings />} />
           <Route path="files" element={<Files />} />
-          <Route path="approvals" element={<ProtectedRoute adminOnly><Approvals /></ProtectedRoute>} />
+          <Route path="approvals" element={<ProtectedRoute><Approvals /></ProtectedRoute>} />
           
           {/* CRM Routes */}
           <Route path="crm" element={<CRMDashboard />} />

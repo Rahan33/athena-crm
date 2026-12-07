@@ -38,9 +38,16 @@ import {
 export default function Dashboard() {
   const navigate = useNavigate();
   const location = useLocation();
+  const userStr = localStorage.getItem('user');
+  const currentUser = userStr ? JSON.parse(userStr) : null;
+
   const query = new URLSearchParams(location.search);
   const initialTab = (query.get('tab') as any) || 'all';
-  const initialRole = (query.get('role') as any) || 'employee';
+  const derivedRole: 'employee' | 'manager' | 'hr' =
+    currentUser?.role === 'Manager' ? 'manager' :
+    (currentUser?.role === 'HR' || currentUser?.role === 'Super Admin' || currentUser?.role === 'Module Admin') ? 'hr' :
+    'employee';
+  const initialRole = (query.get('role') as any) || derivedRole;
   const [activeTab, setActiveTab] = useState<'all' | 'business_os' | 'projects' | 'role_dashboards'>(initialTab);
   const [selectedRole, setSelectedRole] = useState<'employee' | 'manager' | 'hr'>(initialRole);
 
@@ -51,9 +58,6 @@ export default function Dashboard() {
     if (t && ['all', 'business_os', 'projects', 'role_dashboards'].includes(t)) setActiveTab(t);
     if (r && ['employee', 'manager', 'hr'].includes(r)) setSelectedRole(r);
   }, [location.search]);
-
-  const userStr = localStorage.getItem('user');
-  const currentUser = userStr ? JSON.parse(userStr) : null;
 
   // Global counts
   const [employeesCount, setEmployeesCount] = useState(0);

@@ -1,23 +1,54 @@
-import { Router } from 'express';
-import { PrismaClient } from '@prisma/client';
+import { Router, Request } from 'express';
+import path from 'path';
+import { prisma, runWithTenant, currentTenantId, getDefaultTenantId } from './db';
 import makeWASocket, { useMultiFileAuthState as loadBaileysAuthState, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
 import pino from 'pino';
 import twilio from 'twilio';
 import { twilioConfig } from './env';
 import { generateAICompletion, type AIProviderId } from './ai.service';
+import { AuthenticatedUser, encryptSensitiveField } from './security.middleware';
 
 const router = Router();
-const prisma = new PrismaClient();
-
 
 // --------------------------------------------------------
-// IN-MEMORY SOCKET STATE FOR WHATSAPP WEB CONNECTION
+// WHATSAPP WEB SESSIONS, ONE PER TENANT
+// Each tenant links its own phone. Sessions, QR codes, replies and logs never cross tenants.
 // --------------------------------------------------------
-let waSocket: any = null;
-let currentQR: string | null = null;
-let connectionStatus: 'disconnected' | 'connecting' | 'connected' = 'disconnected';
-let activeUserNumber: string | null = null;
+type ConnectionStatus = 'disconnected' | 'connecting' | 'connected';
+
+interface WhatsAppSession {
+  tenantId: string | undefined;
+  socket: any;
+  qr: string | null;
+  status: ConnectionStatus;
+  activeNumber: string | null;
+}
+
+const sessions = new Map<string, WhatsAppSession>();
+const NO_TENANT = '__none__';
+
+function sessionFor(tenantId: string | undefined): WhatsAppSession {
+  const key = tenantId || NO_TENANT;
+  let session = sessions.get(key);
+  if (!session) {
+    session = { tenantId, socket: null, qr: null, status: 'disconnected', activeNumber: null };
+    sessions.set(key, session);
+  }
+  return session;
+}
+
+/**
+ * Login data folder for a tenant's WhatsApp link. The default tenant keeps the original
+ * folder so an existing link survives; other tenants get their own folder.
+ */
+async function authFolderFor(tenantId: string | undefined): Promise<string> {
+  const defaultTenantId = await getDefaultTenantId();
+  if (!tenantId || tenantId === defaultTenantId) return 'whatsapp_auth_info';
+  return path.join('whatsapp_auth_info_tenants', tenantId.replace(/[^a-zA-Z0-9_-]/g, ''));
+}
+
+const tenantOf = (req: Request & { user?: AuthenticatedUser }) => req.user?.tenantId;
 
 async function generateWhatsAppReply(inboundText: string, provider: AIProviderId = 'auto', model?: string, apiKey?: string) {
   const products = await prisma.product.findMany({ take: 12, select: { name: true, sku: true, price: true, stock: true } }).catch(() => []);
@@ -34,58 +65,62 @@ async function generateWhatsAppReply(inboundText: string, provider: AIProviderId
   });
 }
 
-async function startWhatsAppWeb() {
-  if (connectionStatus === 'connected' || connectionStatus === 'connecting') return;
-  
-  connectionStatus = 'connecting';
-  currentQR = null;
+async function startWhatsAppWeb(session: WhatsAppSession) {
+  if (session.status === 'connected' || session.status === 'connecting') return;
+
+  session.status = 'connecting';
+  session.qr = null;
+  // Baileys events fire outside any request, so database work re-enters the tenant explicitly.
+  const inTenant = <T>(fn: () => Promise<T>) => runWithTenant(session.tenantId, fn);
 
   try {
-    const { state, saveCreds } = await loadBaileysAuthState('whatsapp_auth_info');
+    const { state, saveCreds } = await loadBaileysAuthState(await authFolderFor(session.tenantId));
     const { version } = await fetchLatestBaileysVersion();
 
-    waSocket = makeWASocket({
+    const socket = makeWASocket({
       version,
       logger: pino({ level: 'silent' }) as any,
       printQRInTerminal: false,
       auth: state,
       generateHighQualityLinkPreview: true,
     });
+    session.socket = socket;
 
-    waSocket.ev.on('creds.update', saveCreds);
+    socket.ev.on('creds.update', saveCreds);
 
-    waSocket.ev.on('connection.update', async (update: any) => {
+    socket.ev.on('connection.update', async (update: any) => {
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
-        currentQR = await QRCode.toDataURL(qr);
+        session.qr = await QRCode.toDataURL(qr);
       }
 
       if (connection === 'close') {
         const shouldReconnect = (lastDisconnect?.error as any)?.output?.statusCode !== DisconnectReason.loggedOut;
-        console.log('WhatsApp connection closed. Reconnecting:', shouldReconnect);
-        connectionStatus = 'disconnected';
-        currentQR = null;
-        waSocket = null;
+        console.log(`WhatsApp connection closed (tenant ${session.tenantId ?? 'none'}). Reconnecting:`, shouldReconnect);
+        session.status = 'disconnected';
+        session.qr = null;
+        session.socket = null;
         if (shouldReconnect) {
-          startWhatsAppWeb();
+          void startWhatsAppWeb(session);
         }
       } else if (connection === 'open') {
-        console.log('WhatsApp Web Connected!');
-        connectionStatus = 'connected';
-        currentQR = null;
-        activeUserNumber = waSocket?.user?.id?.split(':')[0] || 'Unknown';
+        console.log(`WhatsApp Web connected (tenant ${session.tenantId ?? 'none'})`);
+        session.status = 'connected';
+        session.qr = null;
+        session.activeNumber = socket?.user?.id?.split(':')[0] || 'Unknown';
       }
     });
 
-    waSocket.ev.on('messages.upsert', async (m: any) => {
+    socket.ev.on('messages.upsert', async (m: any) => {
       const msg = m.messages[0];
       if (!msg.message || msg.key.fromMe) return;
 
       const senderNumber = msg.key.remoteJid?.split('@')[0];
       const textMessage = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
+      if (!textMessage) return;
 
-      if (textMessage) {
+      await inTenant(async () => {
         const aiResult = await generateWhatsAppReply(textMessage);
         const aiResponse = aiResult.live
           ? aiResult.text
@@ -102,19 +137,19 @@ async function startWhatsAppWeb() {
           }
         }).catch(err => console.error('Failed to persist AI interaction log:', err));
 
-        if (waSocket && connectionStatus === 'connected') {
+        if (session.socket && session.status === 'connected') {
           try {
-            await waSocket.sendMessage(msg.key.remoteJid!, { text: aiResponse });
+            await session.socket.sendMessage(msg.key.remoteJid!, { text: aiResponse });
           } catch (err) {
             console.error('Error sending reply via Baileys:', err);
           }
         }
-      }
+      }).catch(err => console.error('WhatsApp auto-reply failed:', err));
     });
 
   } catch (err) {
-    console.error("Error starting WhatsApp Web:", err);
-    connectionStatus = 'disconnected';
+    console.error('Error starting WhatsApp Web:', err);
+    session.status = 'disconnected';
   }
 }
 
@@ -123,29 +158,33 @@ async function startWhatsAppWeb() {
 // --------------------------------------------------------
 
 router.get('/web-status', async (req, res) => {
+  const session = sessionFor(tenantOf(req));
   res.json({
     success: true,
-    status: connectionStatus,
-    qrCode: currentQR,
-    activeNumber: activeUserNumber
+    status: session.status,
+    qrCode: session.qr,
+    activeNumber: session.activeNumber
   });
 });
 
 router.post('/web-connect', async (req, res) => {
-  if (connectionStatus === 'disconnected') {
-    startWhatsAppWeb();
+  const session = sessionFor(tenantOf(req));
+  if (session.status === 'disconnected') {
+    void startWhatsAppWeb(session);
   }
-  res.json({ success: true, message: "Connection started" });
+  res.json({ success: true, message: 'Connection started' });
 });
 
 router.post('/web-disconnect', async (req, res) => {
-  if (waSocket) {
-    waSocket.logout();
-    waSocket = null;
+  const session = sessionFor(tenantOf(req));
+  if (session.socket) {
+    try { session.socket.logout(); } catch { /* already closed */ }
+    session.socket = null;
   }
-  connectionStatus = 'disconnected';
-  currentQR = null;
-  res.json({ success: true, message: "Logged out" });
+  session.status = 'disconnected';
+  session.qr = null;
+  session.activeNumber = null;
+  res.json({ success: true, message: 'Logged out' });
 });
 
 router.get('/logs', async (req, res) => {
@@ -181,30 +220,40 @@ router.post('/test-reply', async (req, res) => {
   }
 });
 
+// Provider API keys are stored encrypted and never sent back to the browser.
+function publicAccount<T extends { apiKey?: string | null }>(account: T) {
+  const { apiKey, ...rest } = account;
+  return { ...rest, hasApiKey: Boolean(apiKey) };
+}
+
 // Original Meta/Twilio Accounts DB Routes (kept for backward compatibility)
 router.get('/accounts', async (req, res) => {
   try {
     const accounts = await prisma.whatsAppAccount.findMany({ orderBy: { createdAt: 'desc' } });
-    res.json({ success: true, accounts });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.json({ success: true, accounts: accounts.map(publicAccount) });
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to load accounts' });
   }
 });
 router.post('/accounts/connect', async (req, res) => {
   const { phoneNumber, businessName, provider, apiKey } = req.body;
+  if (!phoneNumber || !businessName) {
+    return res.status(400).json({ success: false, error: 'phoneNumber and businessName are required' });
+  }
+  const storedKey = apiKey ? encryptSensitiveField(String(apiKey)) : undefined;
   try {
     let account = await prisma.whatsAppAccount.findUnique({ where: { phoneNumber } });
     if (account) {
       account = await prisma.whatsAppAccount.update({
         where: { phoneNumber },
-        data: { businessName, provider, apiKey, status: 'Connected', webhookUrl: 'https://api.athena.com/webhooks/whatsapp' }
+        data: { businessName, provider, ...(storedKey ? { apiKey: storedKey } : {}), status: 'Connected', webhookUrl: 'https://api.athena.com/webhooks/whatsapp' }
       });
     } else {
-      account = await prisma.whatsAppAccount.create({ data: { phoneNumber, businessName, provider, apiKey, status: 'Connected', webhookUrl: 'https://api.athena.com/webhooks/whatsapp' } });
+      account = await prisma.whatsAppAccount.create({ data: { phoneNumber, businessName, provider, apiKey: storedKey, status: 'Connected', webhookUrl: 'https://api.athena.com/webhooks/whatsapp' } });
     }
-    res.json({ success: true, account });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.json({ success: true, account: publicAccount(account) });
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to connect account' });
   }
 });
 router.post('/accounts/:id/disconnect', async (req, res) => {
@@ -213,18 +262,19 @@ router.post('/accounts/:id/disconnect', async (req, res) => {
       where: { id: req.params.id },
       data: { status: 'Disconnected', apiKey: null }
     });
-    res.json({ success: true, account });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.json({ success: true, account: publicAccount(account) });
+  } catch {
+    res.status(404).json({ success: false, error: 'Account not found' });
   }
 });
 
-// Unified Outbound WhatsApp & SMS Dispatcher
+// Unified Outbound WhatsApp & SMS Dispatcher (uses the calling tenant's WhatsApp session)
 export async function sendUnifiedMessage(params: { to?: string; phone?: string; message: string; channel?: 'whatsapp' | 'sms' }) {
   const rawRecipient = (params.to || params.phone || '').trim();
   const cleanPhone = rawRecipient.replace(/[^0-9]/g, '');
   const channel = params.channel || 'whatsapp';
   const message = params.message || '';
+  const session = sessions.get(currentTenantId() || NO_TENANT);
 
   // 1. Log in Prisma CommunicationLog
   try {
@@ -241,10 +291,10 @@ export async function sendUnifiedMessage(params: { to?: string; phone?: string; 
     console.error('Failed to log communication:', e);
   }
 
-  // 2. If Baileys WhatsApp Web is connected and channel is whatsapp, send live
-  if (channel === 'whatsapp' && waSocket && connectionStatus === 'connected' && cleanPhone) {
+  // 2. If this tenant's WhatsApp Web session is connected and channel is whatsapp, send live
+  if (channel === 'whatsapp' && session?.socket && session.status === 'connected' && cleanPhone) {
     try {
-      await waSocket.sendMessage(`${cleanPhone}@s.whatsapp.net`, { text: message });
+      await session.socket.sendMessage(`${cleanPhone}@s.whatsapp.net`, { text: message });
       await prisma.aiInteractionLog.create({
         data: {
           customerName: `Outbound (${cleanPhone})`,

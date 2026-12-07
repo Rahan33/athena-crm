@@ -1,9 +1,8 @@
 import express from 'express';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from './db';
 import { parseResumeWithAI } from './ai.service';
 
 const router = express.Router();
-const prisma = new PrismaClient();
 
 function parseJson<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;

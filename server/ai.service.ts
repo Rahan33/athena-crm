@@ -1,11 +1,10 @@
 import { Router } from 'express';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from './db';
 import { GoogleGenAI } from '@google/genai';
 import OpenAI from 'openai';
 import Anthropic from '@anthropic-ai/sdk';
 import { Ollama } from 'ollama';
 
-const prisma = new PrismaClient();
 const router = Router();
 
 export type AIProviderId = 'auto' | 'gemini' | 'openai' | 'claude' | 'ollama';
@@ -41,8 +40,37 @@ const DEFAULT_MODELS: Record<'gemini' | 'openai' | 'claude' | 'ollama', string> 
   ollama: process.env.OLLAMA_MODEL || 'llama3.2'
 };
 
+const DEFAULT_OLLAMA_HOST = process.env.OLLAMA_HOST || 'http://127.0.0.1:11434';
+
+function originOf(raw: string): string | null {
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return null;
+  }
+}
+
+// Ollama hosts the server may call: OLLAMA_HOST plus the comma-separated AI_ALLOWED_OLLAMA_HOSTS.
+const ALLOWED_OLLAMA_ORIGINS = new Set(
+  [DEFAULT_OLLAMA_HOST, ...(process.env.AI_ALLOWED_OLLAMA_HOSTS || '').split(',')]
+    .map(h => h.trim())
+    .filter(Boolean)
+    .map(originOf)
+    .filter((o): o is string => Boolean(o))
+);
+
+/**
+ * A host sent by the browser is only used when it is on the server's allowlist.
+ * Otherwise the server would make requests to any address a user typed in (SSRF).
+ */
+export function resolveOllamaHost(requested?: string): string {
+  if (!requested) return DEFAULT_OLLAMA_HOST;
+  const origin = originOf(requested);
+  return origin && ALLOWED_OLLAMA_ORIGINS.has(origin) ? origin : DEFAULT_OLLAMA_HOST;
+}
+
 async function listOllamaModels(host?: string): Promise<string[]> {
-  const targetHost = host || process.env.OLLAMA_HOST || 'http://127.0.0.1:11434';
+  const targetHost = resolveOllamaHost(host);
   try {
     const client = new Ollama({ host: targetHost });
     const controller = new AbortController();
@@ -91,7 +119,7 @@ export async function getAIStatus(ollamaHost?: string) {
       ollama: {
         label: 'Local Ollama (ollama)',
         configured: ollamaModels.length > 0,
-        host: ollamaHost || process.env.OLLAMA_HOST || 'http://127.0.0.1:11434',
+        host: resolveOllamaHost(ollamaHost),
         defaultModel: ollamaModels[0] || DEFAULT_MODELS.ollama,
         models: ollamaModels.length > 0 ? ollamaModels : ['llama3.2', 'qwen2.5:7b', 'mistral']
       }
@@ -238,8 +266,7 @@ export async function generateAICompletion(opts: AICompletionOptions): Promise<A
     }
 
     // provider === 'ollama'
-    const host = opts.ollamaHost || process.env.OLLAMA_HOST || 'http://127.0.0.1:11434';
-    const client = new Ollama({ host });
+    const client = new Ollama({ host: resolveOllamaHost(opts.ollamaHost) });
     const res = await client.chat({
       model: targetModel,
       messages: [

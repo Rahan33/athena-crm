@@ -31,3 +31,12 @@ server/uploads/*
 .env.*
 !.env.example
 !client/.env.production
+
+# Databases (local dev data, user records and password hashes; never commit)
+server/prisma/*.db
+server/prisma/*.db-journal
+server/data/
+
+# WhatsApp Web login sessions (anyone with these files controls the linked phone)
+server/whatsapp_auth_info/
+server/whatsapp_auth_info_tenants/

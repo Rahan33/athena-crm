@@ -64,7 +64,7 @@ spec:
             failureThreshold: 2
           volumeMounts:
             - name: persistent-storage
-              mountPath: /app/server/prisma
+              mountPath: /app/server/data
             - name: uploads-storage
               mountPath: /app/server/uploads
       volumes:

@@ -1,5 +1,32 @@
 import { useState, useEffect } from 'react';
-import { Check, X, Clock, ShieldAlert, Pencil, Trash2 } from 'lucide-react';
+import { Check, X, Clock, ShieldAlert, CheckCircle2, ArrowRight, UserCheck, Shield } from 'lucide-react';
+
+interface ApprovalStep {
+  id: string;
+  stepOrder: number;
+  approverRole: string;
+  approverName?: string;
+  decision: string;
+  comment?: string;
+  decidedAt?: string;
+}
+
+interface ApprovalRequestItem {
+  id: string;
+  entityType: string;
+  entityId: string;
+  title: string;
+  summary?: string;
+  amount?: number | null;
+  requesterId: string;
+  requesterName: string;
+  department?: string;
+  currentStep: number;
+  totalSteps: number;
+  status: string;
+  createdAt: string;
+  steps: ApprovalStep[];
+}
 
 interface PendingUser {
   id: string;
@@ -11,36 +38,63 @@ interface PendingUser {
 }
 
 export default function Approvals() {
+  const [activeTab, setActiveTab] = useState<'workflows' | 'registrations'>('workflows');
+  const [requests, setRequests] = useState<ApprovalRequestItem[]>([]);
   const [pendingUsers, setPendingUsers] = useState<PendingUser[]>([]);
   const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState('');
 
-  // Edit modal state
-  const [showEditModal, setShowEditModal] = useState(false);
-  const [editingUser, setEditingUser] = useState<PendingUser | null>(null);
-  const [editForm, setEditForm] = useState({
-    name: '',
-    email: '',
-    username: '',
-    department: 'General'
-  });
+  const userStr = localStorage.getItem('user');
+  const currentUser = userStr ? JSON.parse(userStr) : null;
 
-  const fetchPendingUsers = async () => {
+  const loadData = async () => {
+    setLoading(true);
+    setErrorMsg('');
     try {
-      const res = await fetch(`/api/admin/pending`);
-      const data = await res.json();
-      if (Array.isArray(data)) setPendingUsers(data);
+      const [reqRes, userRes] = await Promise.all([
+        fetch('/api/approvals'),
+        fetch('/api/admin/pending')
+      ]);
+      if (reqRes.ok) {
+        const data = await reqRes.json();
+        if (Array.isArray(data)) setRequests(data);
+      }
+      if (userRes.ok) {
+        const users = await userRes.json();
+        if (Array.isArray(users)) setPendingUsers(users);
+      }
     } catch (err) {
-      console.error('Failed to fetch pending users', err);
+      console.error('Failed to load approvals:', err);
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchPendingUsers();
+    void loadData();
   }, []);
 
-  const handleAction = async (userId: string, action: 'approve' | 'reject') => {
+  const handleDecision = async (id: string, decision: 'Approved' | 'Rejected') => {
+    setErrorMsg('');
+    try {
+      const res = await fetch(`/api/approvals/${id}/decision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorMsg(data.error || `Failed to mark as ${decision}`);
+        return;
+      }
+      await loadData();
+    } catch {
+      setErrorMsg('Network error submitting decision');
+    }
+  };
+
+  const handleUserAction = async (userId: string, action: 'approve' | 'reject') => {
+    setErrorMsg('');
     try {
       const res = await fetch(`/api/admin/${action}`, {
         method: 'POST',
@@ -48,231 +102,191 @@ export default function Approvals() {
         body: JSON.stringify({ userId })
       });
       if (res.ok) {
-        setPendingUsers(users => users.filter(u => u.id !== userId));
+        setPendingUsers(prev => prev.filter(u => u.id !== userId));
+        await loadData();
       } else {
-        alert(`Failed to ${action} user`);
+        const data = await res.json();
+        setErrorMsg(data.error || `Failed to ${action} user`);
       }
-    } catch (err) {
-      console.error(`Error during ${action}:`, err);
-    }
-  };
-
-  const openEditModal = (user: PendingUser) => {
-    setEditingUser(user);
-    setEditForm({
-      name: user.name || '',
-      email: user.email || '',
-      username: user.username || '',
-      department: user.department || 'General'
-    });
-    setShowEditModal(true);
-  };
-
-  const handleUpdate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingUser) return;
-    try {
-      const res = await fetch(`/api/admin/pending/${editingUser.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(editForm)
-      });
-      if (res.ok) {
-        setShowEditModal(false);
-        setEditingUser(null);
-        fetchPendingUsers();
-      } else {
-        alert('Failed to update registration');
-      }
-    } catch (err) {
-      console.error(err);
-      alert('Failed to update registration');
-    }
-  };
-
-  const handleDelete = async (id: string) => {
-    if (!window.confirm('Are you sure you want to permanently delete this pending registration?')) return;
-    try {
-      const res = await fetch(`/api/admin/pending/${id}`, {
-        method: 'DELETE'
-      });
-      if (res.ok) {
-        setPendingUsers(users => users.filter(u => u.id !== id));
-      } else {
-        alert('Failed to delete pending user');
-      }
-    } catch (err) {
-      console.error(err);
-      alert('Failed to delete pending user');
+    } catch {
+      setErrorMsg('Failed updating user status');
     }
   };
 
   return (
-    <div className="space-y-6">
-      <div className="bg-white p-6 rounded-lg border border-gray-200 shadow-sm flex items-center justify-between">
+    <div className="space-y-6 max-w-6xl mx-auto">
+      <div className="bg-white p-6 rounded-2xl border border-gray-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h2 className="text-lg font-bold flex items-center gap-2">
-            <ShieldAlert className="w-5 h-5 text-amber-500" />
-            <span>Admin Approvals</span>
+          <h2 className="text-xl font-bold text-gray-900 flex items-center gap-2">
+            <ShieldAlert className="w-6 h-6 text-indigo-600" />
+            Unified Approvals Inbox
           </h2>
-          <p className="text-gray-500 text-sm mt-1">Review and approve new worker account registrations.</p>
+          <p className="text-xs text-gray-500 mt-1">
+            Multi-step approval chains (Employee → Manager → HR/Finance) with enforced separation of duties.
+          </p>
         </div>
-        <div className="bg-blue-50 text-blue-700 px-4 py-2 rounded-lg font-semibold border border-blue-100">
-          {pendingUsers.length} Pending
+        <div className="flex bg-gray-100 p-1 rounded-xl gap-1 w-fit">
+          <button
+            onClick={() => setActiveTab('workflows')}
+            className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-all ${activeTab === 'workflows' ? 'bg-white text-indigo-700 shadow-xs' : 'text-gray-600'}`}
+          >
+            Approval Chains ({requests.length})
+          </button>
+          <button
+            onClick={() => setActiveTab('registrations')}
+            className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-all ${activeTab === 'registrations' ? 'bg-white text-indigo-700 shadow-xs' : 'text-gray-600'}`}
+          >
+            Staff Registrations ({pendingUsers.length})
+          </button>
         </div>
       </div>
 
-      <div className="bg-white rounded-lg border border-gray-200 shadow-sm overflow-hidden">
-        {loading ? (
-          <div className="p-8 text-center text-gray-500">Loading pending requests...</div>
-        ) : pendingUsers.length === 0 ? (
-          <div className="p-12 text-center flex flex-col items-center">
-            <Check className="w-12 h-12 text-emerald-400 mb-3" />
-            <h3 className="text-lg font-medium text-gray-900">You're all caught up!</h3>
-            <p className="text-gray-500">No pending account registrations at this time.</p>
-          </div>
-        ) : (
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="bg-gray-50 border-b border-gray-200 text-sm text-gray-500 uppercase tracking-wider">
-                <th className="px-6 py-4 font-medium">Worker Name</th>
-                <th className="px-6 py-4 font-medium">Username</th>
-                <th className="px-6 py-4 font-medium">Department</th>
-                <th className="px-6 py-4 font-medium">Requested On</th>
-                <th className="px-6 py-4 font-medium text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-200 text-sm">
-              {pendingUsers.map(user => (
-                <tr key={user.id} className="hover:bg-gray-50 transition-colors">
-                  <td className="px-6 py-4">
-                    <div className="font-medium text-gray-900">{user.name}</div>
-                    <div className="text-xs text-gray-500">{user.email}</div>
-                  </td>
-                  <td className="px-6 py-4 text-gray-700 font-mono text-xs">{user.username}</td>
-                  <td className="px-6 py-4">
-                    <span className="px-2.5 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-700">
-                      {user.department}
-                    </span>
-                  </td>
-                  <td className="px-6 py-4 text-gray-500 text-xs flex items-center gap-1 mt-3">
-                    <Clock className="w-3.5 h-3.5" />
-                    <span>{new Date(user.createdAt).toLocaleDateString()}</span>
-                  </td>
-                  <td className="px-6 py-4 text-right">
-                    <div className="flex justify-end gap-1.5">
-                      <button 
-                        onClick={() => openEditModal(user)}
-                        className="p-1.5 bg-blue-50 hover:bg-blue-100 text-blue-600 rounded-md transition-colors"
-                        title="Edit Worker Info"
-                      >
-                        <Pencil className="w-4 h-4" />
-                      </button>
-                      <button 
-                        onClick={() => handleAction(user.id, 'approve')}
-                        className="p-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-600 rounded-md transition-colors"
-                        title="Approve"
-                      >
-                        <Check className="w-4 h-4" />
-                      </button>
-                      <button 
-                        onClick={() => handleAction(user.id, 'reject')}
-                        className="p-1.5 bg-amber-50 hover:bg-amber-100 text-amber-600 rounded-md transition-colors"
-                        title="Reject"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                      <button 
-                        onClick={() => handleDelete(user.id)}
-                        className="p-1.5 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-md transition-colors"
-                        title="Delete Registration"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+      {errorMsg && (
+        <div className="bg-rose-50 border border-rose-200 text-rose-700 px-4 py-3 rounded-xl text-xs font-semibold flex items-center justify-between">
+          <span>{errorMsg}</span>
+          <button onClick={() => setErrorMsg('')} className="text-rose-500 hover:text-rose-700 font-bold">✕</button>
+        </div>
+      )}
+
+      {loading ? (
+        <div className="p-8 text-center text-sm text-gray-500 bg-white rounded-2xl border border-gray-200">
+          Loading approval workflows...
+        </div>
+      ) : activeTab === 'workflows' ? (
+        <div className="space-y-4">
+          {requests.length === 0 ? (
+            <div className="bg-white rounded-2xl border border-gray-200 p-10 text-center text-gray-500">
+              <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto mb-2" />
+              <p className="font-semibold text-sm">No approval requests in queue</p>
+              <p className="text-xs text-gray-400 mt-1">Leave, Overtime, Expense Claims, Quotes, Invoices & Registrations appear here automatically.</p>
+            </div>
+          ) : (
+            requests.map((req) => {
+              const isOwnRequest = currentUser?.id && currentUser.id === req.requesterId;
+              const activeStep = req.steps.find(s => s.stepOrder === req.currentStep);
+              return (
+                <div key={req.id} className="bg-white rounded-2xl border border-gray-200 p-5 shadow-xs space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                          {req.entityType}
+                        </span>
+                        <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full ${
+                          req.status === 'Approved' ? 'bg-emerald-50 text-emerald-700' :
+                          req.status === 'Rejected' ? 'bg-rose-50 text-rose-700' :
+                          'bg-amber-50 text-amber-700'
+                        }`}>
+                          {req.status}
+                        </span>
+                        {req.amount !== null && req.amount !== undefined && (
+                          <span className="text-xs font-bold text-gray-800">₹{req.amount.toLocaleString()}</span>
+                        )}
+                      </div>
+                      <h3 className="font-bold text-gray-900 mt-2">{req.title}</h3>
+                      <p className="text-xs text-gray-500 mt-0.5">
+                        Requested by <strong>{req.requesterName}</strong> ({req.department || 'General'})
+                        {req.summary ? ` • ${req.summary}` : ''}
+                      </p>
                     </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </div>
 
-      {/* Edit Registration Modal */}
-      {showEditModal && editingUser && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-xl w-full max-w-md p-6 relative">
-            <button 
-              onClick={() => { setShowEditModal(false); setEditingUser(null); }}
-              className="absolute top-4 right-4 text-gray-400 hover:text-gray-600 p-1"
-            >
-              <X className="w-5 h-5" />
-            </button>
-            <h3 className="text-lg font-bold text-gray-900 mb-4">Edit Pending Registration</h3>
-            <form onSubmit={handleUpdate} className="space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-gray-700 uppercase mb-1">Full Name</label>
-                <input
-                  type="text"
-                  required
-                  value={editForm.name}
-                  onChange={e => setEditForm({ ...editForm, name: e.target.value })}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 outline-none"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-gray-700 uppercase mb-1">Email Address</label>
-                <input
-                  type="email"
-                  required
-                  value={editForm.email}
-                  onChange={e => setEditForm({ ...editForm, email: e.target.value })}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 outline-none"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-gray-700 uppercase mb-1">Username</label>
-                <input
-                  type="text"
-                  required
-                  value={editForm.username}
-                  onChange={e => setEditForm({ ...editForm, username: e.target.value })}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm font-mono focus:ring-2 focus:ring-blue-500 outline-none"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-gray-700 uppercase mb-1">Department</label>
-                <select
-                  value={editForm.department}
-                  onChange={e => setEditForm({ ...editForm, department: e.target.value })}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 outline-none bg-white"
-                >
-                  <option value="General">General</option>
-                  <option value="Engineering">Engineering</option>
-                  <option value="Sales">Sales</option>
-                  <option value="Marketing">Marketing</option>
-                  <option value="Operations">Operations</option>
-                  <option value="Finance">Finance</option>
-                  <option value="HR">HR</option>
-                </select>
-              </div>
-              <div className="flex justify-end gap-3 mt-6 pt-2 border-t border-gray-100">
-                <button
-                  type="button"
-                  onClick={() => { setShowEditModal(false); setEditingUser(null); }}
-                  className="px-4 py-2 text-sm font-medium text-gray-600 hover:bg-gray-100 rounded-lg transition-colors"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="px-4 py-2 text-sm font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors shadow-sm"
-                >
-                  Save Changes
-                </button>
-              </div>
-            </form>
-          </div>
+                    {req.status === 'Pending' && (
+                      <div className="flex items-center gap-2 shrink-0">
+                        {isOwnRequest ? (
+                          <span className="text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200 px-3 py-1.5 rounded-lg flex items-center gap-1">
+                            <Shield className="w-3.5 h-3.5" /> Separation of Duties (Self-Approval Blocked)
+                          </span>
+                        ) : (
+                          <>
+                            <button
+                              onClick={() => handleDecision(req.id, 'Approved')}
+                              className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg flex items-center gap-1 cursor-pointer"
+                            >
+                              <Check className="w-3.5 h-3.5" /> Approve ({activeStep?.approverRole})
+                            </button>
+                            <button
+                              onClick={() => handleDecision(req.id, 'Rejected')}
+                              className="px-3.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold rounded-lg flex items-center gap-1 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" /> Reject
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Step Chain */}
+                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-100 text-xs">
+                    {req.steps.map((step, i) => (
+                      <div key={step.id} className="flex items-center gap-2">
+                        <div className={`px-3 py-1 rounded-lg border font-semibold ${
+                          step.decision === 'Approved' ? 'bg-emerald-50 border-emerald-200 text-emerald-700' :
+                          step.decision === 'Rejected' ? 'bg-rose-50 border-rose-200 text-rose-700' :
+                          step.stepOrder === req.currentStep && req.status === 'Pending' ? 'bg-indigo-50 border-indigo-300 text-indigo-700' :
+                          'bg-gray-50 border-gray-200 text-gray-500'
+                        }`}>
+                          Step {step.stepOrder}: {step.approverRole} ({step.decision})
+                          {step.approverName ? ` • ${step.approverName}` : ''}
+                        </div>
+                        {i < req.steps.length - 1 && <ArrowRight className="w-3.5 h-3.5 text-gray-400" />}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      ) : (
+        <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden shadow-xs">
+          {pendingUsers.length === 0 ? (
+            <div className="p-10 text-center text-sm text-gray-500">
+              <UserCheck className="w-10 h-10 text-emerald-500 mx-auto mb-2" />
+              All staff registrations have been reviewed.
+            </div>
+          ) : (
+            <table className="min-w-full divide-y divide-gray-200 text-sm">
+              <thead className="bg-gray-50 text-xs text-gray-500 uppercase">
+                <tr>
+                  <th className="px-5 py-3 text-left font-semibold">Applicant</th>
+                  <th className="px-5 py-3 text-left font-semibold">Department</th>
+                  <th className="px-5 py-3 text-left font-semibold">Status</th>
+                  <th className="px-5 py-3 text-right font-semibold">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-100">
+                {pendingUsers.map((u) => (
+                  <tr key={u.id}>
+                    <td className="px-5 py-3">
+                      <p className="font-bold text-gray-900">{u.name} (@{u.username})</p>
+                      <p className="text-xs text-gray-500">{u.email}</p>
+                    </td>
+                    <td className="px-5 py-3 text-xs font-medium text-gray-700">{u.department}</td>
+                    <td className="px-5 py-3">
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-700">
+                        <Clock className="w-3 h-3" /> Pending
+                      </span>
+                    </td>
+                    <td className="px-5 py-3 text-right space-x-2">
+                      <button
+                        onClick={() => handleUserAction(u.id, 'approve')}
+                        className="px-3 py-1 bg-emerald-600 text-white rounded-lg text-xs font-bold hover:bg-emerald-700"
+                      >
+                        Approve
+                      </button>
+                      <button
+                        onClick={() => handleUserAction(u.id, 'reject')}
+                        className="px-3 py-1 bg-rose-50 text-rose-700 border border-rose-200 rounded-lg text-xs font-bold hover:bg-rose-100"
+                      >
+                        Reject
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       )}
     </div>

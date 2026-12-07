@@ -1,10 +1,9 @@
 import express from 'express';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from './db';
 import { cpmKudos } from './hem.routes';
 import { persistNamespace } from './state-store';
 
 const router = express.Router();
-const prisma = new PrismaClient();
 
 function parseJson<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;

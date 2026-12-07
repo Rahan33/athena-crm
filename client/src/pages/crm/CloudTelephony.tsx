@@ -133,7 +133,7 @@ export default function CloudTelephony() {
   }, [telephonyNumbers, selectedFromNumber]);
 
   useEffect(() => {
-    const newSocket = io(import.meta.env.VITE_API_URL || '', { path: '/socket.io' });
+    const newSocket = io(import.meta.env.VITE_API_URL || '', { path: '/socket.io', auth: { token: localStorage.getItem('token') } });
     setSocket(newSocket);
 
     return () => {

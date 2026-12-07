@@ -20,6 +20,11 @@ RUN npm --prefix server run build && npm --prefix client run build
 # Expose the API and UI port
 EXPOSE 4000
 
-# Start the Express server (it also serves client/dist)
+# Database lives in /app/server/data (mount a volume there), outside prisma/ so
+# new migrations shipped in the image are never hidden by the volume.
 WORKDIR /app/server
-CMD ["npm", "run", "start"]
+RUN mkdir -p data
+ENV DATABASE_URL=file:/app/server/data/dev.db
+
+# Apply migrations, then start the Express server (it also serves client/dist)
+CMD ["sh", "-c", "npm run db:setup && npm run start"]

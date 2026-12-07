@@ -7,6 +7,7 @@ import {
   Laptop, Database, HardDrive, Eye, ShieldAlert, Cpu
 } from 'lucide-react';
 import ERPNavigation from '../../components/ERPNavigation';
+import ApprovalChainRules from '../../components/ApprovalChainRules';
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:4000';
 
@@ -57,6 +58,14 @@ export default function Admin() {
   const [companies, setCompanies] = useState<EnterpriseCompany[]>([]);
   const [activeSessions, setActiveSessions] = useState<ActiveSession[]>([]);
   const [editLogs, setEditLogs] = useState<EditLogEntry[]>([]);
+  const [rbacRoles, setRbacRoles] = useState<string[]>([]);
+  const [rbacModules, setRbacModules] = useState<string[]>([]);
+  const [rbacRules, setRbacRules] = useState<any[]>([]);
+  const [adminUsers, setAdminUsers] = useState<any[]>([]);
+  const [tenants, setTenants] = useState<any[]>([]);
+  const [auditLogs, setAuditLogs] = useState<any[]>([]);
+  const [tenantForm, setTenantForm] = useState({ name: '', code: '', plan: 'Enterprise' });
+  const [newBranchForm, setNewBranchForm] = useState({ tenantId: '', name: '', code: '', location: '' });
   // Accounting Period Locks State
   const [periodLocks, setPeriodLocks] = useState<any[]>([]);
   // Document Numbering Series State
@@ -178,6 +187,30 @@ export default function Admin() {
       } catch (e) {
         console.error('Failed to load currencies', e);
       }
+
+      const [rolesRes, usersRes, tenantsRes, auditRes] = await Promise.allSettled([
+        axios.get(`${API_BASE}/api/admin/roles`),
+        axios.get(`${API_BASE}/api/admin/users`),
+        axios.get(`${API_BASE}/api/admin/tenants`),
+        axios.get(`${API_BASE}/api/admin/audit-logs`)
+      ]);
+      if (rolesRes.status === 'fulfilled' && rolesRes.value.data) {
+        setRbacRoles(rolesRes.value.data.roles || []);
+        setRbacModules(rolesRes.value.data.modules || []);
+        setRbacRules(rolesRes.value.data.rules || []);
+      }
+      if (usersRes.status === 'fulfilled' && Array.isArray(usersRes.value.data)) {
+        setAdminUsers(usersRes.value.data);
+      }
+      if (tenantsRes.status === 'fulfilled' && Array.isArray(tenantsRes.value.data)) {
+        setTenants(tenantsRes.value.data);
+        if (tenantsRes.value.data.length > 0 && !newBranchForm.tenantId) {
+          setNewBranchForm(prev => ({ ...prev, tenantId: tenantsRes.value.data[0].id }));
+        }
+      }
+      if (auditRes.status === 'fulfilled' && Array.isArray(auditRes.value.data)) {
+        setAuditLogs(auditRes.value.data);
+      }
     } catch (err) {
       console.error('Failed to load admin governance data', err);
     } finally {
@@ -188,6 +221,62 @@ export default function Admin() {
   useEffect(() => {
     fetchData();
   }, []);
+
+  const handleUpdatePermissionRule = async (role: string, module: string, access: string, scope: string) => {
+    try {
+      await axios.put(`${API_BASE}/api/admin/roles`, { role, module, access, scope });
+      setRbacRules(prev => {
+        const idx = prev.findIndex(r => r.role === role && r.module === module);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = { ...next[idx], access, scope };
+          return next;
+        }
+        return [...prev, { role, module, access, scope }];
+      });
+      setActionMsg(`Updated RBAC permission for ${role} on ${module}: ${access} (${scope})`);
+      setTimeout(() => setActionMsg(''), 4000);
+    } catch {
+      alert('Failed to update RBAC rule');
+    }
+  };
+
+  const handleUpdateUserRole = async (id: string, role: string) => {
+    try {
+      await axios.put(`${API_BASE}/api/admin/users/${id}/role`, { role });
+      setAdminUsers(prev => prev.map(u => (u.id === id ? { ...u, role } : u)));
+      setActionMsg(`Updated user role to ${role}`);
+      setTimeout(() => setActionMsg(''), 4000);
+    } catch {
+      alert('Failed to update user role');
+    }
+  };
+
+  const handleCreateTenant = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await axios.post(`${API_BASE}/api/admin/tenants`, tenantForm);
+      setTenantForm({ name: '', code: '', plan: 'Enterprise' });
+      setActionMsg('Tenant created successfully');
+      setTimeout(() => setActionMsg(''), 4000);
+      fetchData();
+    } catch {
+      alert('Failed to create tenant');
+    }
+  };
+
+  const handleCreateTenantBranch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await axios.post(`${API_BASE}/api/admin/branches`, newBranchForm);
+      setNewBranchForm(prev => ({ ...prev, name: '', code: '', location: '' }));
+      setActionMsg('Branch created under tenant');
+      setTimeout(() => setActionMsg(''), 4000);
+      fetchData();
+    } catch {
+      alert('Failed to create tenant branch');
+    }
+  };
 
   const handleTogglePeriodLock = async (id: string) => {
     try {
@@ -1034,53 +1123,188 @@ export default function Admin() {
               </table>
             </div>
           </div>
+
+          <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden shadow-xs">
+            <div className="p-4 border-b border-gray-100 flex items-center justify-between">
+              <div>
+                <h4 className="text-sm font-bold text-gray-900">Persistent Platform Security &amp; RBAC Audit Logs</h4>
+                <p className="text-xs text-gray-500">Live Prisma AuditLog stream capturing every mutation, permission change, and access denial</p>
+              </div>
+              <span className="text-xs font-bold text-gray-500">{auditLogs.length} events</span>
+            </div>
+            <div className="overflow-x-auto max-h-96 overflow-y-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-gray-50 border-b border-gray-200 text-[11px] font-black uppercase text-gray-500">
+                    <th className="py-2.5 px-4">Time</th>
+                    <th className="py-2.5 px-4">Actor &amp; Role</th>
+                    <th className="py-2.5 px-4">Method &amp; Endpoint</th>
+                    <th className="py-2.5 px-4">Status</th>
+                    <th className="py-2.5 px-4">Action</th>
+                    <th className="py-2.5 px-4">Details</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {auditLogs.map((log: any) => (
+                    <tr key={log.id} className="hover:bg-slate-50">
+                      <td className="py-2.5 px-4 font-mono text-gray-500 whitespace-nowrap">{new Date(log.createdAt).toLocaleString()}</td>
+                      <td className="py-2.5 px-4">
+                        <div className="font-bold text-gray-900">{log.userName || 'System'}</div>
+                        <div className="text-[10px] text-gray-400">{log.userRole || '—'}</div>
+                      </td>
+                      <td className="py-2.5 px-4 font-mono text-gray-700">{log.method || '—'} {log.endpoint || ''}</td>
+                      <td className="py-2.5 px-4">
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                          log.severity === 'CRITICAL' ? 'bg-red-100 text-red-700' :
+                          log.severity === 'WARNING' ? 'bg-amber-100 text-amber-700' :
+                          'bg-emerald-100 text-emerald-700'
+                        }`}>
+                          {log.statusCode || 200} ({log.severity || 'INFO'})
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4 font-semibold text-gray-800">{log.action}</td>
+                      <td className="py-2.5 px-4 text-gray-600">{log.details || log.entity}</td>
+                    </tr>
+                  ))}
+                  {auditLogs.length === 0 && (
+                    <tr><td colSpan={6} className="py-6 text-center text-gray-400">No platform audit events recorded yet.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       )}
 
       {/* ================= TAB 5: ROLES & RBAC ================= */}
       {activeTab === 'roles' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          <div className="bg-white rounded-3xl shadow-xs border border-gray-200 p-6">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="font-bold text-gray-900 text-lg">Senior Chartered Accountant</h3>
-              <Key className="w-5 h-5 text-red-500" />
+        <div className="space-y-6">
+          <div className="bg-white rounded-2xl border border-gray-200 shadow-xs overflow-hidden">
+            <div className="p-5 border-b border-gray-100 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base font-black text-gray-900 flex items-center gap-2">
+                  <ShieldCheck className="w-5 h-5 text-blue-600" /> 9-Role × 10-Module RBAC Permissions Matrix
+                </h3>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  Keys: F (Full), E (Create/Edit), V (View), T (Team/Own), A (Approve), NONE. Changes persist to SQLite &amp; refresh live policy enforcement.
+                </p>
+              </div>
+              <button onClick={fetchData} className="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 rounded-lg text-xs font-bold text-gray-700">
+                Refresh Matrix
+              </button>
             </div>
-            <p className="text-xs text-gray-500 mb-4">Complete financial stewardship, journal vouchers, P&amp;L/Balance Sheet audit, and GST offset filing.</p>
-            <ul className="text-xs space-y-2 text-gray-600 mb-6">
-              <li className="flex items-center"><CheckCircle2 className="w-4 h-4 mr-2 text-green-500" /> Authorize Bank Payouts</li>
-              <li className="flex items-center"><CheckCircle2 className="w-4 h-4 mr-2 text-green-500" /> Statutory GSTR-1 &amp; GSTR-3B Filing</li>
-              <li className="flex items-center"><CheckCircle2 className="w-4 h-4 mr-2 text-green-500" /> Post Year-End Adjusting Journals</li>
-            </ul>
-            <button className="w-full py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 hover:bg-gray-100">Configure Permissions</button>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-gray-50 border-b border-gray-200 text-[11px] font-black uppercase text-gray-500">
+                    <th className="py-3 px-4 sticky left-0 bg-gray-50 z-10">Module</th>
+                    {rbacRoles.map(role => (
+                      <th key={role} className="py-3 px-3 whitespace-nowrap">{role}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {rbacModules.map(mod => (
+                    <tr key={mod} className="hover:bg-slate-50/70">
+                      <td className="py-3 px-4 font-bold text-gray-900 sticky left-0 bg-white z-10 whitespace-nowrap">{mod}</td>
+                      {rbacRoles.map(role => {
+                        const rule = rbacRules.find(r => r.role === role && r.module === mod) || { access: 'NONE', scope: 'own' };
+                        return (
+                          <td key={`${role}-${mod}`} className="py-2 px-2">
+                            <div className="flex flex-col gap-1 min-w-[100px]">
+                              <select
+                                value={rule.access}
+                                onChange={e => handleUpdatePermissionRule(role, mod, e.target.value, rule.scope)}
+                                className="border border-gray-200 rounded-md px-1.5 py-1 text-[11px] font-bold bg-white"
+                              >
+                                <option value="F">F (Full)</option>
+                                <option value="E">E (Edit)</option>
+                                <option value="V">V (View)</option>
+                                <option value="T">T (Team/Own)</option>
+                                <option value="A">A (Approve)</option>
+                                <option value="NONE">NONE</option>
+                              </select>
+                              <select
+                                value={rule.scope}
+                                onChange={e => handleUpdatePermissionRule(role, mod, rule.access, e.target.value)}
+                                className="border border-gray-100 rounded-md px-1.5 py-0.5 text-[10px] text-gray-500 bg-gray-50"
+                              >
+                                <option value="own">own</option>
+                                <option value="team">team</option>
+                                <option value="department">department</option>
+                                <option value="branch">branch</option>
+                                <option value="all">all</option>
+                              </select>
+                            </div>
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
 
-          <div className="bg-white rounded-3xl shadow-xs border border-gray-200 p-6">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="font-bold text-gray-900 text-lg">Statutory Auditor (Read-Only)</h3>
-              <ShieldAlert className="w-5 h-5 text-indigo-500" />
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white rounded-2xl border border-gray-200 shadow-xs p-5">
+              <h3 className="text-sm font-black text-gray-900 mb-3 flex items-center gap-2">
+                <Users className="w-4 h-4 text-purple-600" /> Staff Role Assignment ({adminUsers.length})
+              </h3>
+              <div className="max-h-80 overflow-y-auto divide-y divide-gray-100 text-xs">
+                {adminUsers.map((u: any) => (
+                  <div key={u.id} className="py-2.5 flex items-center justify-between gap-3">
+                    <div>
+                      <p className="font-bold text-gray-900">{u.name}</p>
+                      <p className="text-[11px] text-gray-500">{u.email} • {u.department || 'General'}</p>
+                    </div>
+                    <select
+                      value={u.role}
+                      onChange={e => handleUpdateUserRole(u.id, e.target.value)}
+                      className="border border-gray-200 rounded-lg px-2 py-1 text-xs font-bold bg-white"
+                    >
+                      {(rbacRoles.length > 0 ? rbacRoles : ['Super Admin', 'Module Admin', 'Manager', 'Employee', 'HR', 'Finance', 'Sales', 'IT Admin', 'Customer']).map(r => (
+                        <option key={r} value={r}>{r}</option>
+                      ))}
+                    </select>
+                  </div>
+                ))}
+              </div>
             </div>
-            <p className="text-xs text-gray-500 mb-4">External audit inspection access with locked editing rights and full Edit Log trace visibility.</p>
-            <ul className="text-xs space-y-2 text-gray-600 mb-6">
-              <li className="flex items-center"><CheckCircle2 className="w-4 h-4 mr-2 text-green-500" /> Inspect Trial Balance &amp; Ledgers</li>
-              <li className="flex items-center"><CheckCircle2 className="w-4 h-4 mr-2 text-green-500" /> Export Full Edit Log Trail</li>
-              <li className="flex items-center"><CheckCircle2 className="w-4 h-4 mr-2 text-green-500" /> View GSTR-2B Cross-Reconciliation</li>
-            </ul>
-            <button className="w-full py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 hover:bg-gray-100">Configure Permissions</button>
+
+            <div className="bg-white rounded-2xl border border-gray-200 shadow-xs p-5 space-y-4">
+              <h3 className="text-sm font-black text-gray-900 flex items-center gap-2">
+                <Building2 className="w-4 h-4 text-teal-600" /> Tenant &amp; Branch Isolation ({tenants.length} Tenants)
+              </h3>
+              <div className="space-y-2 max-h-40 overflow-y-auto text-xs">
+                {tenants.map((t: any) => (
+                  <div key={t.id} className="p-2.5 rounded-xl bg-gray-50 border border-gray-100 flex items-center justify-between">
+                    <div>
+                      <p className="font-bold text-gray-900">{t.name} <span className="font-mono text-gray-400">({t.code})</span></p>
+                      <p className="text-[11px] text-gray-500">{t.plan} • {t.branches?.length || 0} branches • {t._count?.users || 0} users</p>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-bold text-[10px]">{t.status}</span>
+                  </div>
+                ))}
+              </div>
+              <form onSubmit={handleCreateTenant} className="grid grid-cols-3 gap-2 pt-2 border-t border-gray-100 text-xs">
+                <input required placeholder="Tenant Name" value={tenantForm.name} onChange={e => setTenantForm({ ...tenantForm, name: e.target.value })} className="border border-gray-200 rounded-lg px-2 py-1.5" />
+                <input required placeholder="Code (e.g. ACME)" value={tenantForm.code} onChange={e => setTenantForm({ ...tenantForm, code: e.target.value })} className="border border-gray-200 rounded-lg px-2 py-1.5" />
+                <button type="submit" className="bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-lg px-3 py-1.5">+ Tenant</button>
+              </form>
+              <form onSubmit={handleCreateTenantBranch} className="grid grid-cols-4 gap-2 text-xs">
+                <select value={newBranchForm.tenantId} onChange={e => setNewBranchForm({ ...newBranchForm, tenantId: e.target.value })} className="border border-gray-200 rounded-lg px-2 py-1.5 bg-white">
+                  {tenants.map((t: any) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                </select>
+                <input required placeholder="Branch Name" value={newBranchForm.name} onChange={e => setNewBranchForm({ ...newBranchForm, name: e.target.value })} className="border border-gray-200 rounded-lg px-2 py-1.5" />
+                <input required placeholder="Code" value={newBranchForm.code} onChange={e => setNewBranchForm({ ...newBranchForm, code: e.target.value })} className="border border-gray-200 rounded-lg px-2 py-1.5" />
+                <button type="submit" className="bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-lg px-3 py-1.5">+ Branch</button>
+              </form>
+            </div>
           </div>
 
-          <div className="bg-white rounded-3xl shadow-xs border border-gray-200 p-6">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="font-bold text-gray-900 text-lg">Warehouse &amp; Logistics Manager</h3>
-              <HardDrive className="w-5 h-5 text-emerald-500" />
-            </div>
-            <p className="text-xs text-gray-500 mb-4">Depot operations, delivery challans, physical stock audits, and inter-godown transfer vouchers.</p>
-            <ul className="text-xs space-y-2 text-gray-600 mb-6">
-              <li className="flex items-center"><CheckCircle2 className="w-4 h-4 mr-2 text-green-500" /> Issue Inter-Godown Stock Transfers</li>
-              <li className="flex items-center"><CheckCircle2 className="w-4 h-4 mr-2 text-green-500" /> Record Batch Expiry &amp; Mfg Lots</li>
-              <li className="flex items-center"><CheckCircle2 className="w-4 h-4 mr-2 text-green-500" /> Dispatch Delivery Challans with E-Way</li>
-            </ul>
-            <button className="w-full py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 hover:bg-gray-100">Configure Permissions</button>
-          </div>
+          {/* Configurable approval chains */}
+          <ApprovalChainRules />
         </div>
       )}
 

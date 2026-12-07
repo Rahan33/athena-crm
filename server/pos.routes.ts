@@ -1,8 +1,7 @@
 import { Router } from 'express';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from './db';
 
 const router = Router();
-const prisma = new PrismaClient();
 
 // Unified POS Shift Drawer State
 const activeShift = {

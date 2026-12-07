@@ -8,7 +8,11 @@
     "start": "tsx index.ts",
     "build": "prisma generate",
     "prisma:generate": "prisma generate",
-    "prisma:migrate": "prisma migrate deploy"
+    "prisma:migrate": "prisma migrate deploy",
+    "db:setup": "tsx scripts/db-setup.ts",
+    "db:migrate:dev": "prisma migrate dev",
+    "seed": "tsx seed.ts",
+    "test": "tsx --test --test-concurrency=1 tests/rbac-phase0.test.ts tests/security-fixes.test.ts tests/auth-hardening.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.16.0",
@@ -38,6 +42,7 @@
     "@types/node": "^24.13.4",
     "@types/nodemailer": "^8.0.2",
     "prisma": "5.22.0",
+    "socket.io-client": "^4.8.4",
     "tsx": "^4.23.13",
     "typescript": "~6.0.2"
   }

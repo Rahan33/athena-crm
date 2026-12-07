@@ -48,6 +48,7 @@ interface EmployeeRecord {
   address: string;
   ctc: number;
   baseSalary: number;
+  salaryMasked?: boolean;
   skills: string;
   certifications: string;
   employmentHistory: string;
@@ -84,8 +85,9 @@ function mapApiUserToRecord(u: any): EmployeeRecord {
       phone: d.emergencyContactPhone || ''
     },
     address: d.address || '',
-    ctc: Number(d.ctc) || (Number(d.baseSalary || 0) * 12),
-    baseSalary: Number(d.baseSalary) || 60000,
+    salaryMasked: Boolean(u.salaryMasked || d.salaryMasked),
+    ctc: (u.salaryMasked || d.salaryMasked) ? 0 : (Number(d.ctc) || (Number(d.baseSalary || 0) * 12)),
+    baseSalary: (u.salaryMasked || d.salaryMasked) ? 0 : (Number(d.baseSalary) || 60000),
     skills: d.skills || '',
     certifications: d.certifications || '',
     employmentHistory: d.employmentHistory || '',
@@ -580,6 +582,7 @@ export default function EmployeeInfo() {
                     <td className="px-5 py-3.5">
                       <div className="font-mono text-gray-700">PAN: {emp.panNumber || '—'}</div>
                       <div className="font-mono text-[10px] text-gray-400">UAN: {emp.uanNumber || '—'}</div>
+                      <div className="text-[10px] text-gray-400">{emp.salaryMasked ? 'Salary: Confidential' : `CTC: ₹${(emp.ctc || 0).toLocaleString('en-IN')}`}</div>
                     </td>
                     <td className="px-5 py-3.5">
                       <div className="text-gray-800 font-medium">{emp.bankDetails?.bankName || '—'}</div>

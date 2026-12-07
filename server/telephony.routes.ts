@@ -1,13 +1,37 @@
 import { Router } from 'express';
 import express from 'express';
 import twilio from 'twilio';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from './db';
 import { sendUnifiedMessage } from './ai-whatsapp.routes';
 import { generateAICompletion } from './ai.service';
 import { twilioConfig } from './env';
 
-const prisma = new PrismaClient();
 const router = Router();
+
+const isProduction = process.env.NODE_ENV === 'production';
+
+/** Public base URL Twilio uses to reach this server (set PUBLIC_BASE_URL behind a proxy or load balancer). */
+function publicBaseUrl(req: express.Request): string {
+  return (process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+}
+
+/**
+ * Twilio webhooks are public URLs, so only accept requests signed by Twilio
+ * (X-Twilio-Signature: HMAC of the URL + form params, keyed with the account auth token).
+ * For local testing without Twilio, TWILIO_SKIP_WEBHOOK_VALIDATION=true is honoured outside production only.
+ */
+export function verifyTwilioSignature(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (!isProduction && process.env.TWILIO_SKIP_WEBHOOK_VALIDATION === 'true') return next();
+  if (!twilioConfig.authToken) {
+    return res.status(503).json({ error: 'Twilio is not configured on the server.' });
+  }
+  const signature = req.get('X-Twilio-Signature');
+  const url = publicBaseUrl(req) + req.originalUrl;
+  if (!signature || !twilio.validateRequest(twilioConfig.authToken, signature, url, req.body || {})) {
+    return res.status(403).json({ error: 'Invalid Twilio signature' });
+  }
+  next();
+}
 // Endpoint to generate Access Token for WebRTC Client
 router.get('/token', (req, res) => {
   const { accountSid, apiKey, apiSecret, twimlAppSid } = twilioConfig;
@@ -35,7 +59,7 @@ router.get('/token', (req, res) => {
 });
 
 // TwiML webhook for outbound calls
-router.post('/voice', async (req, res) => {
+router.post('/voice', verifyTwilioSignature, async (req, res) => {
   const VoiceResponse = twilio.twiml.VoiceResponse;
   const response = new VoiceResponse();
   const body = req.body || {};
@@ -70,7 +94,7 @@ router.post('/voice', async (req, res) => {
   const dial = response.dial({
     callerId: callerId,
     record: 'record-from-answer',
-    recordingStatusCallback: 'https://athena-crm-s1au.onrender.com/api/telephony/recording-status'
+    recordingStatusCallback: `${publicBaseUrl(req)}/api/telephony/recording-status`
   });
   
   if (to) {
@@ -84,7 +108,7 @@ router.post('/voice', async (req, res) => {
 });
 
 // Webhook for when recording finishes
-router.post('/recording-status', async (req, res) => {
+router.post('/recording-status', verifyTwilioSignature, async (req, res) => {
   const body = req.body || {};
   const callSid = body.CallSid;
   const recordingUrl = body.RecordingUrl;
@@ -119,7 +143,7 @@ router.post('/send-message', async (req, res) => {
 });
 
 // Incoming Webhook for Twilio to hit when a customer replies
-router.post('/webhook/incoming', express.urlencoded({ extended: true }), async (req, res) => {
+router.post('/webhook/incoming', express.urlencoded({ extended: true }), verifyTwilioSignature, async (req, res) => {
   const From = req.body.From || '';
   const Body = req.body.Body || '';
   const incomingMsg = Body.toLowerCase();

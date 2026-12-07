@@ -1,50 +1,155 @@
 generator client {
-  provider = "prisma-client-js"
+  provider        = "prisma-client-js"
+  previewFeatures = ["omitApi"] // lets server/db.ts hide password hashes globally
 }
 
 datasource db {
   provider = "sqlite"
-  url      = "file:./dev.db"
+  url      = env("DATABASE_URL")
+}
+
+model Tenant {
+  id        String   @id @default(uuid())
+  name      String
+  code      String   @unique
+  plan      String   @default("Enterprise")
+  status    String   @default("Active")
+  branches  Branch[]
+  users     User[]
+  createdAt DateTime @default(now())
+}
+
+model Branch {
+  id        String   @id @default(uuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  name      String
+  code      String
+  location  String?
+  users     User[]
+  createdAt DateTime @default(now())
+
+  @@unique([tenantId, code])
+}
+
+model RolePermissionRule {
+  id        String   @id @default(uuid())
+  role      String // Super Admin, Module Admin, Manager, Employee, HR, Finance, Sales, IT Admin, Customer
+  module    String // CRM, HR, ERP, Finance, POS, eCommerce, Office, AI, IT, Admin
+  access    String // Comma flags: F, E, V, T, A, or NONE
+  scope     String // own, team, department, branch, all
+  notes     String?
+  updatedAt DateTime @updatedAt
+
+  @@unique([role, module])
+}
+
+model ApprovalRequest {
+  id            String         @id @default(uuid())
+  tenantId      String?
+  entityType    String // Leave, Overtime, Expense, Quote, Invoice, Payroll, UserRegistration
+  entityId      String
+  title         String
+  summary       String?
+  amount        Float?
+  requesterId   String // Enforces Separation of Duties (requesterId !== approverId)
+  requesterName String
+  department    String?
+  branchId      String?
+  currentStep   Int            @default(1)
+  totalSteps    Int            @default(2)
+  status        String         @default("Pending") // Pending, Approved, Rejected
+  steps         ApprovalStep[]
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  @@index([tenantId])
+}
+
+model ApprovalStep {
+  id           String          @id @default(uuid())
+  requestId    String
+  request      ApprovalRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  stepOrder    Int
+  approverRole String // Manager, HR, Finance, Super Admin
+  approverId   String?
+  approverName String?
+  decision     String          @default("Pending") // Pending, Approved, Rejected, Skipped
+  comment      String?
+  decidedAt    DateTime?
+}
+
+// Configurable approval chains. For a request, the active rule for its entityType
+// with the highest minAmount <= request amount wins; tenant rules beat global ones.
+model ApprovalChainRule {
+  id         String   @id @default(uuid())
+  tenantId   String? // null = applies to every tenant
+  entityType String // Leave, Overtime, Expense, Quote, Invoice, Payroll, UserRegistration
+  minAmount  Float    @default(0)
+  steps      String // JSON array of approver roles, e.g. ["Manager","Finance"]
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([entityType])
+}
+
+model Notification {
+  id        String   @id @default(uuid())
+  userId    String
+  title     String
+  message   String
+  link      String?
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
 }
 
 model User {
-  id                String               @id @default(uuid())
-  username          String?              @unique
-  email             String               @unique
-  password          String
-  name              String
-  role              String               @default("Employee")
-  department        String
-  status            String               @default("APPROVED") // PENDING, APPROVED, REJECTED
-  createdAt         DateTime             @default(now())
-  updatedAt         DateTime             @updatedAt
-  leaves            LeaveRequest[]
-  messages          Message[]
-  channels          ChannelUser[]
+  id                    String               @id @default(uuid())
+  username              String?              @unique
+  email                 String               @unique
+  password              String
+  name                  String
+  role                  String               @default("Employee")
+  department            String
+  status                String               @default("APPROVED") // PENDING, APPROVED, REJECTED
+  tenantId              String?
+  tenant                Tenant?              @relation(fields: [tenantId], references: [id])
+  branchId              String?
+  branch                Branch?              @relation(fields: [branchId], references: [id])
+  managerId             String?
+  moduleAdminScopesJson String?
+  customerId            String?
+  createdAt             DateTime             @default(now())
+  updatedAt             DateTime             @updatedAt
+  leaves                LeaveRequest[]
+  messages              Message[]
+  channels              ChannelUser[]
   // CRM Relations
-  assignedLeads     Lead[]
-  assignedCustomers Customer[]
-  salesDocuments    SalesDocument[]
-  supportTickets    SupportTicket[]
-  createdTickets    SupportTicket[]      @relation("CreatedTickets")
-  communications    CommunicationLog[]
+  assignedLeads         Lead[]
+  assignedCustomers     Customer[]
+  salesDocuments        SalesDocument[]
+  supportTickets        SupportTicket[]
+  createdTickets        SupportTicket[]      @relation("CreatedTickets")
+  communications        CommunicationLog[]
   // HEM Relations
-  employeeDetail    EmployeeDetail?
-  hemShifts         HemShift[]
-  attendanceLogs    AttendanceLog[]
-  leaveBalances     LeaveBalance[]
-  payrollRecords    PayrollRecord[]
-  performanceReview PerformanceReview[]
+  employeeDetail        EmployeeDetail?
+  hemShifts             HemShift[]
+  attendanceLogs        AttendanceLog[]
+  leaveBalances         LeaveBalance[]
+  payrollRecords        PayrollRecord[]
+  performanceReview     PerformanceReview[]
   // OS & ERP Relations
-  tasks             Task[]
-  financeRecords    FinanceTransaction[]
-  projects          Project[]
-  assets            Asset[]
-  auditLogs         AuditLog[]
+  tasks                 Task[]
+  financeRecords        FinanceTransaction[]
+  projects              Project[]
+  assets                Asset[]
+  auditLogs             AuditLog[]
 }
 
 model LeaveRequest {
   id        String   @id @default(uuid())
+  tenantId  String? // tenant isolation, set automatically by server/db.ts
   userId    String
   user      User     @relation(fields: [userId], references: [id])
   startDate DateTime
@@ -52,15 +157,20 @@ model LeaveRequest {
   reason    String
   status    String   @default("Pending") // Pending, Approved, Rejected
   createdAt DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 model Channel {
   id        String        @id @default(uuid())
+  tenantId  String? // tenant isolation, set automatically by server/db.ts
   name      String
   isGroup   Boolean       @default(false)
   createdAt DateTime      @default(now())
   users     ChannelUser[]
   messages  Message[]
+
+  @@index([tenantId])
 }
 
 model ChannelUser {
@@ -75,6 +185,7 @@ model ChannelUser {
 
 model Message {
   id        String   @id @default(uuid())
+  tenantId  String? // tenant isolation, set automatically by server/db.ts
   content   String
   userId    String
   channelId String
@@ -82,6 +193,8 @@ model Message {
   channel   Channel  @relation(fields: [channelId], references: [id])
   fileUrl   String? // For attachments
   createdAt DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 // ==========================================
@@ -90,6 +203,7 @@ model Message {
 
 model Lead {
   id             String             @id @default(uuid())
+  tenantId       String? // tenant isolation, set automatically by server/db.ts
   name           String
   company        String?
   email          String?
@@ -102,10 +216,13 @@ model Lead {
   createdAt      DateTime           @default(now())
   updatedAt      DateTime           @updatedAt
   communications CommunicationLog[]
+
+  @@index([tenantId])
 }
 
 model Customer {
   id             String             @id @default(uuid())
+  tenantId       String? // tenant isolation, set automatically by server/db.ts
   name           String
   company        String?
   email          String?
@@ -121,6 +238,8 @@ model Customer {
   supportTickets SupportTicket[]
   communications CommunicationLog[]
   tasks          Task[]
+
+  @@index([tenantId])
 }
 
 model ContactPerson {
@@ -136,6 +255,7 @@ model ContactPerson {
 
 model SalesDocument {
   id          String    @id @default(uuid())
+  tenantId    String? // tenant isolation, set automatically by server/db.ts
   type        String // Quotation, Estimate, SalesOrder, Invoice
   customerId  String
   customer    Customer  @relation(fields: [customerId], references: [id])
@@ -148,6 +268,8 @@ model SalesDocument {
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
   payments    Payment[]
+
+  @@index([tenantId])
 }
 
 model Payment {
@@ -161,6 +283,7 @@ model Payment {
 
 model SupportTicket {
   id              String    @id @default(uuid())
+  tenantId        String? // tenant isolation, set automatically by server/db.ts
   ticketNumber    String?
   customerId      String?
   customer        Customer? @relation(fields: [customerId], references: [id])
@@ -181,10 +304,13 @@ model SupportTicket {
   status          String    @default("Open") // Open, In Progress, Assigned, Resolved, Closed, Escalated
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
+
+  @@index([tenantId])
 }
 
 model CommunicationLog {
   id          String    @id @default(uuid())
+  tenantId    String? // tenant isolation, set automatically by server/db.ts
   type        String // WhatsApp, Email, SMS, Call
   direction   String // Inbound, Outbound
   content     String
@@ -195,6 +321,8 @@ model CommunicationLog {
   createdById String?
   createdBy   User?     @relation(fields: [createdById], references: [id])
   timestamp   DateTime  @default(now())
+
+  @@index([tenantId])
 }
 
 // ==========================================
@@ -203,6 +331,7 @@ model CommunicationLog {
 
 model EmployeeDetail {
   id                    String    @id @default(uuid())
+  tenantId              String? // tenant isolation, set automatically by server/db.ts
   userId                String    @unique
   user                  User      @relation(fields: [userId], references: [id])
   empCode               String?
@@ -232,20 +361,26 @@ model EmployeeDetail {
   empStatus             String    @default("Active")
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
+
+  @@index([tenantId])
 }
 
 model HemShift {
   id        String   @id @default(uuid())
+  tenantId  String? // tenant isolation, set automatically by server/db.ts
   userId    String
   user      User     @relation(fields: [userId], references: [id])
   shiftName String
   startTime String // e.g., "09:00"
   endTime   String // e.g., "17:00"
   date      DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 model AttendanceLog {
   id          String    @id @default(uuid())
+  tenantId    String? // tenant isolation, set automatically by server/db.ts
   userId      String
   user        User      @relation(fields: [userId], references: [id])
   type        String // Check-in, Check-out, Break-start, Break-end
@@ -258,19 +393,25 @@ model AttendanceLog {
   sourceType  String?
   confidence  Float?
   isLate      Boolean   @default(false)
+
+  @@index([tenantId])
 }
 
 model LeaveBalance {
-  id        String @id @default(uuid())
+  id        String  @id @default(uuid())
+  tenantId  String? // tenant isolation, set automatically by server/db.ts
   userId    String
-  user      User   @relation(fields: [userId], references: [id])
+  user      User    @relation(fields: [userId], references: [id])
   leaveType String // Paid, Unpaid, Sick, Casual
-  totalDays Int    @default(20)
-  usedDays  Int    @default(0)
+  totalDays Int     @default(20)
+  usedDays  Int     @default(0)
+
+  @@index([tenantId])
 }
 
 model PayrollRecord {
   id            String   @id @default(uuid())
+  tenantId      String? // tenant isolation, set automatically by server/db.ts
   userId        String
   user          User     @relation(fields: [userId], references: [id])
   month         String // e.g., "September 2026"
@@ -283,10 +424,13 @@ model PayrollRecord {
   netSalary     Float
   status        String   @default("Pending") // Pending, Paid
   createdAt     DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 model PerformanceReview {
   id         String   @id @default(uuid())
+  tenantId   String? // tenant isolation, set automatically by server/db.ts
   userId     String
   user       User     @relation(fields: [userId], references: [id])
   period     String // e.g., "Q3 2026"
@@ -295,6 +439,8 @@ model PerformanceReview {
   feedback   String?
   promoted   Boolean  @default(false)
   createdAt  DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 // ==========================================
@@ -303,6 +449,7 @@ model PerformanceReview {
 
 model Task {
   id          String    @id @default(uuid())
+  tenantId    String? // tenant isolation, set automatically by server/db.ts
   title       String
   description String?
   status      String    @default("Pending") // Pending, In Progress, Completed, Delayed
@@ -313,16 +460,21 @@ model Task {
   customer    Customer? @relation(fields: [customerId], references: [id])
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
+
+  @@index([tenantId])
 }
 
 model JobOpening {
   id           String           @id @default(uuid())
+  tenantId     String? // tenant isolation, set automatically by server/db.ts
   title        String
   department   String
   status       String           @default("Open") // Open, Closed
   description  String
   applications JobApplication[]
   createdAt    DateTime         @default(now())
+
+  @@index([tenantId])
 }
 
 model JobApplication {
@@ -339,6 +491,7 @@ model JobApplication {
 
 model FinanceTransaction {
   id          String   @id @default(uuid())
+  tenantId    String? // tenant isolation, set automatically by server/db.ts
   type        String // Income, Expense, Receivable, Payable
   amount      Float
   category    String
@@ -347,6 +500,8 @@ model FinanceTransaction {
   userId      String?
   user        User?    @relation(fields: [userId], references: [id])
   date        DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 // ==========================================
@@ -355,6 +510,7 @@ model FinanceTransaction {
 
 model Product {
   id           String         @id @default(uuid())
+  tenantId     String? // tenant isolation, set automatically by server/db.ts
   name         String
   sku          String         @unique
   barcode      String?        @unique
@@ -366,20 +522,26 @@ model Product {
   updatedAt    DateTime       @updatedAt
   orderItems   PosOrderItem[]
   webProduct   WebProduct?
+
+  @@index([tenantId])
 }
 
 model Supplier {
   id          String   @id @default(uuid())
+  tenantId    String? // tenant isolation, set automatically by server/db.ts
   name        String
   contactName String?
   email       String?
   phone       String?
   address     String?
   createdAt   DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 model Project {
   id          String    @id @default(uuid())
+  tenantId    String? // tenant isolation, set automatically by server/db.ts
   name        String
   description String?
   status      String    @default("Planning") // Planning, Active, Completed, On Hold
@@ -389,10 +551,13 @@ model Project {
   user        User?     @relation(fields: [userId], references: [id])
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
+
+  @@index([tenantId])
 }
 
 model Asset {
   id           String   @id @default(uuid())
+  tenantId     String? // tenant isolation, set automatically by server/db.ts
   name         String
   category     String // Electronics, Furniture, Vehicle
   serialNo     String?  @unique
@@ -401,17 +566,31 @@ model Asset {
   assignedTo   User?    @relation(fields: [assignedToId], references: [id])
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+
+  @@index([tenantId])
 }
 
 model AuditLog {
-  id        String   @id @default(uuid())
-  action    String
-  entity    String
-  entityId  String?
-  details   String?
-  userId    String?
-  user      User?    @relation(fields: [userId], references: [id])
-  createdAt DateTime @default(now())
+  id         String   @id @default(uuid())
+  tenantId   String?
+  action     String
+  entity     String
+  entityId   String?
+  details    String?
+  userId     String?
+  user       User?    @relation(fields: [userId], references: [id])
+  userName   String?
+  userRole   String?
+  method     String?
+  endpoint   String?
+  statusCode Int?
+  severity   String   @default("LOW")
+  ipAddress  String?
+  beforeJson String?
+  afterJson  String?
+  createdAt  DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 // ==========================================
@@ -419,6 +598,7 @@ model AuditLog {
 // ==========================================
 model PosOrder {
   id          String         @id @default(uuid())
+  tenantId    String? // tenant isolation, set automatically by server/db.ts
   receiptId   String         @unique
   cashierId   String
   subtotal    Float
@@ -428,6 +608,8 @@ model PosOrder {
   status      String         @default("Completed")
   createdAt   DateTime       @default(now())
   items       PosOrderItem[]
+
+  @@index([tenantId])
 }
 
 model PosOrderItem {
@@ -445,6 +627,7 @@ model PosOrderItem {
 // ==========================================
 model EmailMessage {
   id          String   @id @default(uuid())
+  tenantId    String? // tenant isolation, set automatically by server/db.ts
   threadId    String?
   subject     String
   from        String
@@ -453,10 +636,13 @@ model EmailMessage {
   status      String   @default("Sent") // Draft, Sent, Received
   isAiDrafted Boolean  @default(false)
   createdAt   DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 model MeetingSession {
   id         String    @id @default(uuid())
+  tenantId   String? // tenant isolation, set automatically by server/db.ts
   roomCode   String    @unique
   hostId     String
   title      String
@@ -464,6 +650,8 @@ model MeetingSession {
   transcript String?
   createdAt  DateTime  @default(now())
   endedAt    DateTime?
+
+  @@index([tenantId])
 }
 
 // ==========================================
@@ -471,29 +659,36 @@ model MeetingSession {
 // ==========================================
 model OnlineStoreSettings {
   id         String   @id @default(uuid())
+  tenantId   String? // tenant isolation, set automatically by server/db.ts
   domainName String   @default("myshop.com")
   themeColor String   @default("#000000")
   isActive   Boolean  @default(true)
   updatedAt  DateTime @updatedAt
+
+  @@index([tenantId])
 }
 
 model WebProduct {
-  ondcListing  OndcListing?
-  id           String       @id @default(uuid())
-  productId    String?      @unique
-  product      Product?     @relation(fields: [productId], references: [id])
-  title        String
-  description  String
-  imageUrl     String
-  seoTags      String
-  isPublished  Boolean      @default(true)
-  onlinePrice  Float
-  createdAt    DateTime     @default(now())
-  updatedAt    DateTime     @updatedAt
+  ondcListing OndcListing?
+  id          String       @id @default(uuid())
+  tenantId    String? // tenant isolation, set automatically by server/db.ts
+  productId   String?      @unique
+  product     Product?     @relation(fields: [productId], references: [id])
+  title       String
+  description String
+  imageUrl    String
+  seoTags     String
+  isPublished Boolean      @default(true)
+  onlinePrice Float
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  @@index([tenantId])
 }
 
 model WebOrder {
   id              String   @id @default(uuid())
+  tenantId        String? // tenant isolation, set automatically by server/db.ts
   orderNumber     String   @unique
   customerName    String
   customerEmail   String
@@ -503,6 +698,8 @@ model WebOrder {
   trackingNumber  String?
   items           String // JSON of items ordered
   createdAt       DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 // --- ONDC Integration Models ---
@@ -519,6 +716,7 @@ model OndcListing {
 
 model OndcOrder {
   id             String   @id @default(uuid())
+  tenantId       String? // tenant isolation, set automatically by server/db.ts
   networkOrderId String   @unique
   buyerApp       String // e.g., "Paytm", "Pincode"
   customerName   String
@@ -527,11 +725,14 @@ model OndcOrder {
   items          String // JSON string of items bought
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
+
+  @@index([tenantId])
 }
 
 // --- PAYMENTS ---
 model PaymentTransaction {
   id            String   @id @default(uuid())
+  tenantId      String? // tenant isolation, set automatically by server/db.ts
   transactionId String   @unique
   amount        Float
   currency      String   @default("USD")
@@ -539,21 +740,27 @@ model PaymentTransaction {
   source        String // POS, eCommerce, ONDC, Payment Link
   customerName  String
   createdAt     DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 model PaymentLink {
   id          String   @id @default(uuid())
+  tenantId    String? // tenant isolation, set automatically by server/db.ts
   linkId      String   @unique
   amount      Float
   description String
   url         String
   status      String   @default("Active") // Active, Paid, Expired
   createdAt   DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 // --- COMMUNICATIONS & WHATSAPP ---
 model WhatsAppAccount {
   id           String   @id @default(uuid())
+  tenantId     String? // tenant isolation, set automatically by server/db.ts
   phoneNumber  String   @unique
   businessName String
   provider     String   @default("Meta Business Cloud") // Meta, Twilio
@@ -562,10 +769,13 @@ model WhatsAppAccount {
   webhookUrl   String?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+
+  @@index([tenantId])
 }
 
 model AiInteractionLog {
   id             String   @id @default(uuid())
+  tenantId       String? // tenant isolation, set automatically by server/db.ts
   customerName   String
   channel        String   @default("WhatsApp")
   timestamp      DateTime @default(now())
@@ -574,6 +784,8 @@ model AiInteractionLog {
   provider       String?
   model          String?
   createdAt      DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 // ==========================================
@@ -582,6 +794,7 @@ model AiInteractionLog {
 
 model CrmDeal {
   id                String   @id @default(uuid())
+  tenantId          String? // tenant isolation, set automatically by server/db.ts
   title             String
   company           String   @default("Enterprise Client")
   contactPerson     String   @default("")
@@ -595,10 +808,13 @@ model CrmDeal {
   notes             String   @default("")
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
+
+  @@index([tenantId])
 }
 
 model CrmGoal {
   id             String   @id @default(uuid())
+  tenantId       String? // tenant isolation, set automatically by server/db.ts
   title          String
   targetType     String   @default("Revenue")
   targetAmount   Float    @default(0)
@@ -611,10 +827,13 @@ model CrmGoal {
   notes          String   @default("")
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
+
+  @@index([tenantId])
 }
 
 model CrmCampaign {
   id               String   @id @default(uuid())
+  tenantId         String? // tenant isolation, set automatically by server/db.ts
   name             String
   type             String   @default("Email Blast")
   status           String   @default("Planning")
@@ -629,10 +848,13 @@ model CrmCampaign {
   notes            String   @default("")
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
+
+  @@index([tenantId])
 }
 
 model TelephonyCallLog {
   id                String   @id @default(uuid())
+  tenantId          String? // tenant isolation, set automatically by server/db.ts
   callId            String
   contactName       String
   phoneNumber       String
@@ -649,6 +871,8 @@ model TelephonyCallLog {
   notes             String   @default("")
   tagsJson          String?
   createdAt         DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 // ==========================================
@@ -657,6 +881,7 @@ model TelephonyCallLog {
 
 model HrDocument {
   id             String   @id
+  tenantId       String? // tenant isolation, set automatically by server/db.ts
   employeeId     String   @default("General")
   employeeName   String   @default("Company-Wide")
   category       String   @default("Identification & KYC")
@@ -670,10 +895,13 @@ model HrDocument {
   verifiedAt     String?
   notes          String   @default("")
   createdAt      DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 model HrCommunication {
   id                     String   @id
+  tenantId               String? // tenant isolation, set automatically by server/db.ts
   title                  String
   category               String   @default("Corporate Announcement")
   targetAudience         String   @default("All Employees")
@@ -686,10 +914,13 @@ model HrCommunication {
   readCount              Int      @default(0)
   acknowledgmentRequired Boolean  @default(false)
   createdAt              DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 model HrSurvey {
   id             String   @id
+  tenantId       String? // tenant isolation, set automatically by server/db.ts
   title          String
   description    String
   category       String   @default("eNPS & Culture")
@@ -699,10 +930,13 @@ model HrSurvey {
   averageScore   Float    @default(0)
   status         String   @default("Active")
   createdAt      DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 model StatutoryReport {
   id               String   @id
+  tenantId         String? // tenant isolation, set automatically by server/db.ts
   actType          String
   period           String
   state            String
@@ -713,19 +947,25 @@ model StatutoryReport {
   fileDownloadUrl  String
   comments         String   @default("")
   createdAt        DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 model HrLetterTemplate {
   id            String   @id
+  tenantId      String? // tenant isolation, set automatically by server/db.ts
   name          String
   type          String
   variablesJson String   @default("[]")
   body          String
   createdAt     DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 model HrLetterHistory {
   id            String   @id
+  tenantId      String? // tenant isolation, set automatically by server/db.ts
   templateId    String
   templateName  String
   employeeId    String
@@ -735,10 +975,13 @@ model HrLetterHistory {
   pdfUrl        String
   status        String   @default("Dispatched & Archived")
   createdAt     DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 model HrFormSubmission {
   id             String   @id
+  tenantId       String? // tenant isolation, set automatically by server/db.ts
   formId         String
   formName       String
   employeeName   String
@@ -749,6 +992,8 @@ model HrFormSubmission {
   reviewedBy     String?
   reviewedAt     String?
   createdAt      DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 // ==========================================
@@ -757,6 +1002,7 @@ model HrFormSubmission {
 
 model RecruitmentRequisition {
   id             String   @id
+  tenantId       String? // tenant isolation, set automatically by server/db.ts
   title          String
   department     String   @default("Engineering")
   hiringManager  String   @default("HR Admin")
@@ -771,34 +1017,43 @@ model RecruitmentRequisition {
   targetDate     String?
   description    String   @default("")
   createdAt      DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 model SourcingChannel {
-  id              String @id
+  id              String  @id
+  tenantId        String? // tenant isolation, set automatically by server/db.ts
   name            String
   type            String
-  candidatesCount Int    @default(0)
-  costSpent       Float  @default(0)
-  hiredCount      Int    @default(0)
-  efficiencyScore Int    @default(0)
+  candidatesCount Int     @default(0)
+  costSpent       Float   @default(0)
+  hiredCount      Int     @default(0)
+  efficiencyScore Int     @default(0)
+
+  @@index([tenantId])
 }
 
 model SourcingCampaign {
-  id             String @id
+  id             String  @id
+  tenantId       String? // tenant isolation, set automatically by server/db.ts
   name           String
   requisitionId  String?
-  channelsJson   String @default("[]")
-  budget         Float  @default(2000)
-  spent          Float  @default(0)
-  leadsGenerated Int    @default(0)
-  qualifiedLeads Int    @default(0)
-  status         String @default("Active")
+  channelsJson   String  @default("[]")
+  budget         Float   @default(2000)
+  spent          Float   @default(0)
+  leadsGenerated Int     @default(0)
+  qualifiedLeads Int     @default(0)
+  status         String  @default("Active")
   startDate      String
   endDate        String
+
+  @@index([tenantId])
 }
 
 model RecruitmentCandidate {
   id              String   @id
+  tenantId        String? // tenant isolation, set automatically by server/db.ts
   name            String
   email           String
   phone           String   @default("")
@@ -817,10 +1072,13 @@ model RecruitmentCandidate {
   resumeSummary   String   @default("")
   aiAnalysisJson  String?
   createdAt       DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 model CandidateCommunication {
   id             String   @id
+  tenantId       String? // tenant isolation, set automatically by server/db.ts
   candidateId    String?
   candidateName  String
   candidateEmail String
@@ -830,18 +1088,24 @@ model CandidateCommunication {
   sender         String   @default("Athena HR Talent Team")
   status         String   @default("Delivered")
   sentAt         DateTime @default(now())
+
+  @@index([tenantId])
 }
 
 model CommunicationTemplate {
-  id      String @id
-  title   String
-  type    String
-  subject String
-  body    String
+  id       String  @id
+  tenantId String? // tenant isolation, set automatically by server/db.ts
+  title    String
+  type     String
+  subject  String
+  body     String
+
+  @@index([tenantId])
 }
 
 model BackgroundScreening {
   id            String  @id
+  tenantId      String? // tenant isolation, set automatically by server/db.ts
   candidateId   String
   candidateName String
   position      String
@@ -853,10 +1117,13 @@ model BackgroundScreening {
   status        String  @default("In Progress")
   checksJson    String  @default("[]")
   notes         String  @default("")
+
+  @@index([tenantId])
 }
 
 model OfferLetter {
   id                    String  @id
+  tenantId              String? // tenant isolation, set automatically by server/db.ts
   candidateId           String
   candidateName         String
   requisitionId         String
@@ -874,6 +1141,8 @@ model OfferLetter {
   createdDate           String
   eSignatureTrackingId  String
   signedDate            String?
+
+  @@index([tenantId])
 }
 
 // ==========================================

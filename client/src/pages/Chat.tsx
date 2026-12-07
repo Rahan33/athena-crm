@@ -53,7 +53,7 @@ export default function Chat() {
 
     fetchChannels();
 
-    const newSocket = io(import.meta.env.VITE_API_URL || 'http://localhost:4000');
+    const newSocket = io(import.meta.env.VITE_API_URL || 'http://localhost:4000', { auth: { token: localStorage.getItem('token') } });
     setSocket(newSocket);
 
     return () => {

@@ -1,20 +1,21 @@
-import express from 'express';
-import { PrismaClient } from '@prisma/client';
+import express, { Request, Response } from 'express';
+import { prisma } from './db';
+import { AuthenticatedUser } from './security.middleware';
+import { filterRecordsByScope } from './rbac';
 
 const router = express.Router();
-const prisma = new PrismaClient();
 
 // =======================
 // LEADS
 // =======================
 
-router.get('/leads', async (req, res) => {
+router.get('/leads', async (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   try {
     const leads = await prisma.lead.findMany({
       include: { assignedTo: { select: { id: true, name: true } } },
       orderBy: { createdAt: 'desc' }
     });
-    res.json(leads);
+    res.json(filterRecordsByScope(leads as any[], req.user, 'CRM', { ownerKeys: ['assignedToId', 'id'] }));
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch leads' });
   }
@@ -49,13 +50,13 @@ router.put('/leads/:id/status', async (req, res) => {
 // CUSTOMERS
 // =======================
 
-router.get('/customers', async (req, res) => {
+router.get('/customers', async (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   try {
     const customers = await prisma.customer.findMany({
       include: { assignedTo: { select: { id: true, name: true } } },
       orderBy: { createdAt: 'desc' }
     });
-    res.json(customers);
+    res.json(filterRecordsByScope(customers as any[], req.user, 'CRM', { ownerKeys: ['assignedToId', 'id'] }));
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch customers' });
   }
@@ -257,13 +258,16 @@ function formatCallLog(c: any) {
   };
 }
 
-router.get('/tickets', async (req, res) => {
+router.get('/tickets', async (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   try {
     const rows = await prisma.supportTicket.findMany({
       include: { customer: true, assignedTo: true },
       orderBy: { createdAt: 'desc' }
     });
-    res.json(rows.map(formatTicket));
+    const scoped = filterRecordsByScope(rows as any[], req.user, 'CRM', {
+      ownerKeys: ['assignedToId', 'userId', 'customerId']
+    });
+    res.json(scoped.map(formatTicket));
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch support tickets' });
   }
@@ -414,10 +418,10 @@ router.post('/tickets/:id/work-order/complete', async (req, res) => {
 // 2. DEALS PIPELINE
 // ==========================================
 
-router.get('/deals', async (req, res) => {
+router.get('/deals', async (req: Request & { user?: AuthenticatedUser }, res: Response) => {
   try {
     const rows = await prisma.crmDeal.findMany({ orderBy: { createdAt: 'desc' } });
-    res.json(rows);
+    res.json(filterRecordsByScope(rows as any[], req.user, 'CRM', { ownerKeys: ['assignedTo', 'id'] }));
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch deals' });
   }
